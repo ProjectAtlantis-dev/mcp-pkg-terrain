@@ -1,1 +1,10 @@
 /.env
+__pycache__/
+*.py[cod]
+.DS_Store
+*.db
+*.db-*
+*.json
+*.log
+Coastline/blocks/*.gpkg
+Coastline/blocks/*.part
