@@ -56,6 +56,27 @@ async def index():
     return "Terrain robot"
 
 
+async def check_steps(command_prefix: str = "") -> list[dict]:
+    """One {name, done, state, fix, waitsOn} per TERRAIN_STEPS entry, in order."""
+    progress = user_progress(read_json(PROGRESS_PATH), caller())
+    steps: list[dict] = []
+    for name, needs, check in TERRAIN_STEPS:
+        waits_on = next((number for number in needs if not steps[number - 1]["done"]), None)
+        if waits_on is not None:
+            steps.append({"name": name, "done": False, "waitsOn": waits_on, "fix": None,
+                          "state": f"needs step {waits_on} ({TERRAIN_STEPS[waits_on - 1][0]}) first."})
+            continue
+        result = await check(progress, command_prefix)
+        steps.append({"name": name, "done": result["fix"] is None, "waitsOn": None, **result})
+    return steps
+
+
+@visible
+async def is_done() -> bool:
+    """Whether every Terrain setup step is complete."""
+    return all(step["done"] for step in await check_steps())
+
+
 @visible
 async def get_status(command_prefix: str, current_folder: str):
     """
@@ -67,16 +88,7 @@ async def get_status(command_prefix: str, current_folder: str):
     if command_prefix not in ("", "/"):
         raise ValueError(f"command_prefix must be '' or '/', got {command_prefix!r}")
 
-    progress = user_progress(read_json(PROGRESS_PATH), caller())
-    steps: list[dict] = []
-    for name, needs, check in TERRAIN_STEPS:
-        waits_on = next((number for number in needs if not steps[number - 1]["done"]), None)
-        if waits_on is not None:
-            steps.append({"name": name, "done": False, "waitsOn": waits_on, "fix": None,
-                          "state": f"needs step {waits_on} ({TERRAIN_STEPS[waits_on - 1][0]}) first."})
-            continue
-        result = await check(progress, command_prefix)
-        steps.append({"name": name, "done": result["fix"] is None, "waitsOn": None, **result})
+    steps = await check_steps(command_prefix)
 
     current = next((number for number, step in enumerate(steps, 1) if not step["done"]), None)
     lines = [f"Terrain has {len(steps)} steps:"]
@@ -92,6 +104,9 @@ async def get_status(command_prefix: str, current_folder: str):
         lines.append(f"{number}. [{label}] {step['name']}: {step['state']}")
     if current is None:
         lines.append("Terrain is set up.")
+        lines.append(
+            "Call finish_subjob with a short summary of what was set up to return to the parent job."
+        )
     else:
         lines.append(f"Next (Terrain step {current}): {steps[current - 1]['fix']}")
     return "\n".join(lines)
