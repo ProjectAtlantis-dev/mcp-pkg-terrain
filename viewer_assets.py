@@ -154,10 +154,6 @@ def startup_assets() -> dict[str, Any]:
             if props.get("tileId"):
                 item["tileId"] = props["tileId"]
             structures.append(item)
-        if not vehicles:
-            raise AssetCatalogUnavailable(
-                "local asset catalog contains no enabled vehicle assets"
-            )
     except sqlite3.Error as exc:
         raise AssetCatalogUnavailable(
             f"local asset catalog is unreadable: {exc}"
