@@ -1,6 +1,25 @@
 """Schema setup for the Terrain asset catalog."""
 
+import json
 import sqlite3
+
+DEFAULT_ASSET_METADATA: tuple[tuple[str, str], ...] = (
+    ("schema_version", "4"),
+    ("vehicle_asset_type", json.dumps("KØRETØJ")),
+    ("structure_asset_type", json.dumps("STRUKTUR")),
+    (
+        "vehicle_definition",
+        json.dumps(
+            {
+                "url": "/models/patria_amv.glb",
+                "realLengthM": 7.7,
+                "tireDiameterM": 1.27,
+                "altOffsetM": 0.05,
+            }
+        ),
+    ),
+    ("structure_definition", json.dumps({"url": "/models/structure.glb"})),
+)
 
 
 def create(connection: sqlite3.Connection) -> None:
@@ -49,5 +68,9 @@ def create(connection: sqlite3.Connection) -> None:
             value TEXT NOT NULL
         );
         """
+    )
+    connection.executemany(
+        "INSERT OR IGNORE INTO asset_metadata (key, value) VALUES (?, ?)",
+        DEFAULT_ASSET_METADATA,
     )
     connection.commit()

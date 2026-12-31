@@ -2,6 +2,8 @@
 
 import base64
 import struct
+import urllib.error
+import urllib.request
 import uuid
 import zlib
 from functools import lru_cache
@@ -11,6 +13,88 @@ import atlantis
 from dynamic_functions.Terrain.Database.database import ux_status
 from dynamic_functions.Terrain.Asset.database import ux_status as asset_ux_status
 from dynamic_functions.Terrain.Server.server import status as server_status
+
+VIEWER_BASE_URL = "http://localhost:5173"
+
+
+def _probe_viewer_health() -> tuple[str, str]:
+    """Return (state, title) for the 3D viewer: ('on'|'degraded'|'off', detail)."""
+    try:
+        with urllib.request.urlopen(f"{VIEWER_BASE_URL}/", timeout=1.5) as resp:
+            if resp.status != 200:
+                return ("degraded", f"3D viewer returned HTTP {resp.status}")
+    except Exception:
+        return ("off", f"3D viewer not listening at {VIEWER_BASE_URL}")
+
+    try:
+        with urllib.request.urlopen(f"{VIEWER_BASE_URL}/api/assets", timeout=1.5) as resp:
+            if resp.status == 200:
+                return ("on", f"3D viewer & /api/assets healthy at {VIEWER_BASE_URL}")
+            return ("degraded", f"3D viewer /api/assets returned HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        return ("degraded", f"3D viewer /api/assets failed (HTTP {exc.code})")
+    except Exception as exc:
+        return ("degraded", f"3D viewer /api/assets unreachable: {exc}")
+
+
+def _viewer_status_bar() -> str:
+    """Build the dashboard component confirming the 3D viewer and its /api/assets are working."""
+    uid = uuid.uuid4().hex[:8]
+    state, detail = _probe_viewer_health()
+    if state == "on":
+        light_color = "#22c55e"
+        light_glow = "34, 197, 94"
+    elif state == "degraded":
+        light_color = "#f59e0b"
+        light_glow = "245, 158, 11"
+    else:
+        light_color = "#ef4444"
+        light_glow = "239, 68, 68"
+    safe_detail = detail.replace('"', "&quot;")
+
+    return f"""
+<style>
+  #terrain-viewer-status-{uid} {{
+    box-sizing: border-box;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 14px;
+    align-items: center;
+    width: 100%;
+    padding: 4.8px;
+    color: #fffaf0;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }}
+  #terrain-viewer-status-{uid} .terrain-viewer-label {{
+    justify-self: start;
+    margin: 0;
+    color: rgba(42, 42, 42, 0.92);
+    font-family: "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+    font-size: 17px;
+    font-stretch: condensed;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-decoration: none;
+    text-shadow:
+      0 -1px 0 rgba(0, 0, 0, 0.72),
+      0 1px 0 rgba(255, 255, 255, 0.52);
+  }}
+  #terrain-viewer-status-{uid} .terrain-viewer-light {{
+    justify-self: end;
+    width: 34px;
+    height: 5px;
+    background: {light_color};
+    border-radius: 1px;
+    box-shadow:
+      0 0 5px rgba({light_glow}, 0.72),
+      0 0 11px rgba({light_glow}, 0.34);
+  }}
+</style>
+<div id="terrain-viewer-status-{uid}" aria-label="3D viewer status" title="{safe_detail}">
+  <a class="terrain-viewer-label" href="{VIEWER_BASE_URL}/" target="_blank" rel="noopener noreferrer">3D VIEWER</a>
+  <span class="terrain-viewer-light" role="status" aria-label="{state}" title="{safe_detail}"></span>
+</div>
+"""
 
 
 def _server_status_bar() -> str:
@@ -113,6 +197,7 @@ async def dashboard() -> None:
           {_server_status_bar()}
           {ux_status()}
           {asset_ux_status()}
+          {_viewer_status_bar()}
         </div>
         """,
     ]

@@ -56,7 +56,7 @@ async def asset_lifecycle() -> dict:
                 ],
             )
             connection.executemany(
-                "INSERT INTO asset_metadata (key, value) VALUES (?, ?)",
+                "INSERT OR REPLACE INTO asset_metadata (key, value) VALUES (?, ?)",
                 [
                     ("schema_version", "4"),
                     ("vehicle_asset_type", json.dumps("KØRETØJ")),
