@@ -1,4 +1,4 @@
-"""Explicit Government of Greenland WMS hydrography acquisition."""
+"""Explicit Dataforsyningen gl_aabent_land WMS hydrography acquisition."""
 
 from __future__ import annotations
 
@@ -13,23 +13,48 @@ import zlib
 import atlantis
 import numpy as np
 from PIL import Image, UnidentifiedImageError
+from rasterio.crs import CRS
+from rasterio.transform import from_bounds as transform_from_bounds
+from rasterio.warp import Resampling, reproject, transform_bounds
+from scipy.ndimage import binary_closing, binary_fill_holes
 
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.tiles import ensure_tile_row
+from dynamic_functions.Terrain.dataforsyningen import _require_token
 from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
 from dynamic_functions.Terrain.tile_address import require_tile_id, tile_bounds
 
 
-SOURCE = "govmin_gl_aabent_land"
-VERSION = 1
+SOURCE = "dataforsyningen_gl_aabent_land"
+VERSION = 4
 GRID_N = 65
 OVERSAMPLE = 8
-WMS_ENDPOINT = "https://gis.govmin.gl/geoserver/wms"
-WMS_LAYER = "Greenland:gl_aabent_land"
+WMS_ENDPOINT = "https://api.dataforsyningen.dk/wms/gl_aabent_land"
+WMS_LAYER = "gl_aabent_land"
+WMS_CRS = "EPSG:3184"
 
 
 class HydrographyClobberError(RuntimeError):
     """Raised when a hydrography write would replace different source data."""
+
+
+def _wms_bbox(bbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """Transform EPSG:3413 tile bounds to padded EPSG:3184 WMS bounds."""
+
+    transformed = transform_bounds(
+        CRS.from_epsg(3413),
+        CRS.from_epsg(3184),
+        *bbox,
+        densify_pts=21,
+    )
+    width_padding = (transformed[2] - transformed[0]) * 0.05
+    height_padding = (transformed[3] - transformed[1]) * 0.05
+    return (
+        float(transformed[0] - width_padding),
+        float(transformed[1] - height_padding),
+        float(transformed[2] + width_padding),
+        float(transformed[3] + height_padding),
+    )
 
 
 def _request_spec(tile_id: str) -> dict:
@@ -37,27 +62,30 @@ def _request_spec(tile_id: str) -> dict:
 
     require_tile_id(tile_id)
     bbox = tile_bounds(tile_id, GREENLAND_BBOX)
+    wms_bbox = _wms_bbox(bbox)
     sample_resolution = GRID_N * OVERSAMPLE
     params = {
         "SERVICE": "WMS",
-        "VERSION": "1.1.1",
+        "VERSION": "1.3.0",
         "REQUEST": "GetMap",
         "LAYERS": WMS_LAYER,
         "STYLES": "",
-        "SRS": "EPSG:3413",
-        "BBOX": ",".join(str(float(value)) for value in bbox),
+        "CRS": WMS_CRS,
+        "BBOX": ",".join(str(float(value)) for value in wms_bbox),
         "WIDTH": str(sample_resolution),
         "HEIGHT": str(sample_resolution),
         "FORMAT": "image/png",
     }
     return {
-        "provider": "Government of Greenland",
+        "provider": "dataforsyningen",
         "dataset": "gl_aabent_land",
         "artifact": "rendered_hydrography_mask",
         "tileId": tile_id,
         "endpoint": WMS_ENDPOINT,
         "crs": "EPSG:3413",
         "bbox": list(bbox),
+        "wmsCrs": WMS_CRS,
+        "wmsBbox": list(wms_bbox),
         "resolution": GRID_N,
         "oversample": OVERSAMPLE,
         "width": sample_resolution,
@@ -71,18 +99,30 @@ def _request_spec(tile_id: str) -> dict:
 
 
 def _water_pixels(rgb: np.ndarray) -> np.ndarray:
-    """Identify the WMS's blue water cartography without accepting white."""
+    """Identify blue water cartography while excluding white/ice and removing map labels."""
 
     values = np.asarray(rgb, dtype=np.int16)
     if values.ndim != 3 or values.shape[2] != 3:
         raise ValueError("hydrography image must contain RGB pixels")
     red, green, blue = values[..., 0], values[..., 1], values[..., 2]
-    return (
-        (blue >= 145)
-        & ((blue - red) >= 18)
-        & ((green - red) >= 10)
-        & ((blue - green) >= 12)
+    water = (
+        (blue >= 180)
+        & (red <= 170)
+        & ((green - red) >= 40)
+        & ((blue - red) >= 65)
     )
+    if not water.any() or water.all():
+        return water
+    # gl_aabent_land prints dark-grey text labels and contour strokes over blue
+    # ocean (RGB ~ 120, 124, 127). Close thin cool-toned ink strokes surrounded
+    # by water so they never create false land spikes in the ocean, while
+    # leaving warm beige land and white holes untouched.
+    overlay_ink = (blue >= red) & (red <= 175) & (blue <= 230)
+    if not overlay_ink.any():
+        return water
+    closed = binary_closing(water, structure=np.ones((13, 13), dtype=bool))
+    closed = binary_fill_holes(closed)
+    return water | (closed & overlay_ink)
 
 
 def _decode_mask(payload: bytes, resolution: int = GRID_N) -> np.ndarray:
@@ -124,12 +164,75 @@ def _fetch_url(url: str, timeout: int = 30) -> tuple[bytes, dict]:
         }
 
 
-def _acquire_mask(tile_id: str, fetcher=_fetch_url) -> tuple[np.ndarray, dict]:
+def _reproject_wms_to_3413(
+    payload: bytes,
+    wms_bbox: list[float] | tuple[float, float, float, float],
+    terrain_bbox: list[float] | tuple[float, float, float, float],
+    sample_resolution: int,
+    resolution: int = GRID_N,
+) -> bytes:
+    """Reproject a north-first EPSG:3184 WMS PNG onto vertex-centered EPSG:3413 bounds.
+
+    Terrain masks use a shared-edge ``resolution x resolution`` vertex grid
+    spanning ``terrain_bbox``. Expanding the destination raster by half a vertex
+    step on each side centers boundary cells on the shared tile edges so
+    neighboring tiles sample the same shoreline along their shared seam.
+    """
+
+    try:
+        source_image = Image.open(io.BytesIO(payload)).convert("RGB")
+        source_image.load()
+    except (OSError, TypeError, ValueError, UnidentifiedImageError) as exc:
+        raise ValueError("corrupt hydrography WMS image") from exc
+    source_pixels = np.asarray(source_image, dtype=np.uint8)
+    source_transform = transform_from_bounds(
+        wms_bbox[0], wms_bbox[1], wms_bbox[2], wms_bbox[3],
+        source_image.width, source_image.height,
+    )
+    dx = (terrain_bbox[2] - terrain_bbox[0]) / (resolution - 1)
+    dy = (terrain_bbox[3] - terrain_bbox[1]) / (resolution - 1)
+    destination_transform = transform_from_bounds(
+        terrain_bbox[0] - dx / 2.0,
+        terrain_bbox[1] - dy / 2.0,
+        terrain_bbox[2] + dx / 2.0,
+        terrain_bbox[3] + dy / 2.0,
+        sample_resolution,
+        sample_resolution,
+    )
+    destination = np.zeros((sample_resolution, sample_resolution, 3), dtype=np.uint8)
+    for band in range(3):
+        reproject(
+            source=source_pixels[:, :, band],
+            destination=destination[:, :, band],
+            src_transform=source_transform,
+            src_crs=CRS.from_epsg(3184),
+            dst_transform=destination_transform,
+            dst_crs=CRS.from_epsg(3413),
+            resampling=Resampling.nearest,
+        )
+    output = io.BytesIO()
+    Image.fromarray(destination).save(output, format="PNG")
+    return output.getvalue()
+
+
+def _acquire_mask(tile_id: str, fetcher=None) -> tuple[np.ndarray, dict]:
     """Fetch and decode one WMS mask without opening the terrain database."""
 
     request = _request_spec(tile_id)
-    url = f"{request['endpoint']}?{urllib.parse.urlencode(request['params'])}"
-    payload, response = fetcher(url)
+    if fetcher is None:
+        token = _require_token()
+        query = urllib.parse.urlencode({"token": token, **request["params"]})
+        raw_payload, response = _fetch_url(f"{request['endpoint']}?{query}")
+        payload = _reproject_wms_to_3413(
+            raw_payload,
+            request["wmsBbox"],
+            request["bbox"],
+            request["width"],
+            request["resolution"],
+        )
+    else:
+        url = f"{request['endpoint']}?{urllib.parse.urlencode(request['params'])}"
+        payload, response = fetcher(url)
     mask = _decode_mask(payload, request["resolution"])
     values = mask.astype(np.uint8)
     return mask, {

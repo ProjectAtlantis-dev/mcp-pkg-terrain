@@ -1,6 +1,8 @@
 """Dataforsyningen WMS request construction without provider I/O."""
 
 import io
+import logging
+from http.client import HTTPException
 import hashlib
 import os
 import time
@@ -39,6 +41,39 @@ def _require_token() -> str:
             "Set DATAFORSYNINGEN_TOKEN in Terrain/.env."
         )
     return token
+
+
+def _probe_provider(name: str, url: str) -> None:
+    """Reject explicit login failures. An unavailable provider can still serve from cache."""
+
+    log = logging.getLogger("terrain.viewer_http")
+    try:
+        payload, response = _http_get(url, timeout=5, retries=1)
+    except (OSError, HTTPException) as exc:
+        # Transport errors may contain the token-bearing request URL.
+        log.warning("Dataforsyningen %s probe unavailable (%s)", name, type(exc).__name__)
+        return
+    status = response.get("status", "provider_error")
+    code = response.get("httpStatus")
+    if status == "authentication_error" or code in (401, 403):
+        raise RuntimeError(
+            f"Dataforsyningen {name} rejected the token (HTTP {code}). "
+            "Verify DATAFORSYNINGEN_TOKEN in Terrain/.env."
+        )
+    if payload is None:
+        log.warning("Dataforsyningen %s probe unavailable (%s, HTTP %s)", name, status, code)
+        return
+    try:
+        with Image.open(io.BytesIO(payload)) as image:
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        log.warning("Dataforsyningen %s probe returned an invalid image", name)
+
+
+def _verify_imagery_provider(token: str, tile_id: str = "10-328-212") -> None:
+    request = _request_spec(tile_id)
+    params = {**request["params"], "WIDTH": 16, "HEIGHT": 16, "token": token}
+    _probe_provider("imagery", f"{request['endpoint']}?{urllib.parse.urlencode(params)}")
 
 
 def _parse_spot_dates(payload: bytes) -> dict:

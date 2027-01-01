@@ -9,10 +9,12 @@ import sqlite3
 from collections import Counter
 
 from dynamic_functions.Terrain.Database.database import db
+from dynamic_functions.Terrain.Database.tiles import synthetic_children
 from dynamic_functions.Terrain.binary_batch import encode_composed_tiles_binary
 from dynamic_functions.Terrain.composition import (
     MAX_COMPOSE_TILES,
-    compose_tiles_from_ready_data,
+    compose_tile_batch,
+    finish_heightmaps,
 )
 from dynamic_functions.Terrain.terrain_config import (
     GREENLAND_BBOX,
@@ -64,7 +66,7 @@ def altitude_depth_cap(
     max_depth: int,
     previous_depth: int | None = None,
 ) -> int:
-    """Return Flask's altitude ceiling with optional client hysteresis."""
+    """Refine at the normal altitude threshold and damp coarsening on ascent."""
 
     depth = max_depth
     while (
@@ -75,19 +77,13 @@ def altitude_depth_cap(
     if previous_depth is None:
         return depth
 
-    previous = max(
-        LOD_COARSE_FLOOR_DEPTH,
-        min(int(max_depth), int(previous_depth)),
-    )
+    # The viewer already stabilizes AGL. Holding the coarser level on
+    # descent as well can strand a stationary camera below the threshold
+    # until a reload clears previous_depth.
+    previous = min(max_depth, max(LOD_COARSE_FLOOR_DEPTH, previous_depth))
     if depth < previous:
         boundary = LOD_ALTITUDE_WIDTH_FACTOR * _tile_width_m(previous)
         if altitude <= boundary * (1.0 + LOD_ALTITUDE_HYSTERESIS):
-            return previous
-    elif depth > previous:
-        boundary = LOD_ALTITUDE_WIDTH_FACTOR * _tile_width_m(
-            min(int(max_depth), previous + 1)
-        )
-        if altitude >= boundary * (1.0 - LOD_ALTITUDE_HYSTERESIS):
             return previous
     return depth
 
@@ -193,7 +189,6 @@ def _balance_lod_tiles(
     tiles: list[dict],
     camera_x: float,
     camera_y: float,
-    max_range: float,
     max_depth: int,
 ) -> tuple[list[dict], int]:
     """Purely refine the coarse side of every depth gap beyond 2:1."""
@@ -222,13 +217,12 @@ def _balance_lod_tiles(
                 )
                 bbox = tile_bounds(child_id, GREENLAND_BBOX)
                 distance = _distance_to_bbox(camera_x, camera_y, bbox)
-                if distance <= max_range:
-                    by_id[child_id] = {
-                        "tileId": child_id,
-                        "depth": child_depth,
-                        "bbox": [float(value) for value in bbox],
-                        "distance": distance,
-                    }
+                by_id[child_id] = {
+                    "tileId": child_id,
+                    "depth": child_depth,
+                    "bbox": [float(value) for value in bbox],
+                    "distance": distance,
+                }
             refined += 1
             if len(by_id) > MAX_LOD_TILES:
                 raise RuntimeError(
@@ -250,7 +244,6 @@ def _walk_lod(
     camera_y: float,
     max_range: float,
     settled_depth: int,
-    altitude: float,
 ) -> list[dict]:
     leaves: list[dict] = []
 
@@ -260,12 +253,9 @@ def _walk_lod(
         distance = _distance_to_bbox(camera_x, camera_y, bbox)
         if distance > max_range:
             return
-        target_depth = lod_target_depth(
-            distance,
-            max_range,
-            settled_depth,
-            altitude,
-        )
+        # Applying the raw altitude limit again would silently undo the
+        # selected ceiling during an ascent.
+        target_depth = lod_target_depth(distance, max_range, settled_depth)
         if depth >= target_depth:
             leaves.append(
                 {
@@ -328,9 +318,9 @@ def select_lod_tiles(
         requested_depth,
         previous,
     )
-    tiles = _walk_lod(x, y, radius, settled_depth, camera_altitude)
+    tiles = _walk_lod(x, y, radius, settled_depth)
     tiles, balanced = _balance_lod_tiles(
-        tiles, x, y, radius, settled_depth
+        tiles, x, y, settled_depth
     )
     depth_counts = Counter(tile["depth"] for tile in tiles)
     return {
@@ -445,10 +435,9 @@ def resolve_lod_coverage(
     """Resolve current camera leaves to exact tiles or ready ancestors.
 
     Each desired tile independently selects its nearest render-ready ancestor.
-    Distinct selections deliberately remain hierarchical: a coarse fallback
-    may coexist with exact descendants needed by neighboring targets.  The
-    viewer clips the coarse mesh around those descendants, so one unresolved
-    target cannot downgrade an otherwise ready part of the camera footprint.
+    Source coverage can include a coarse fallback as well as exact descendants
+    needed by neighboring targets. Camera composition samples that fallback
+    into synthetic leaves so the rendered grids do not overlap.
 
     Stored descendants outside the current desired leaf set are deliberately
     ignored.  They remain durable database cache entries, but camera movement
@@ -557,6 +546,7 @@ def compose_camera_from_ready_data(
     origin_y: float | None = None,
     *,
     persist_texture_repairs: bool = False,
+    persist_synthetic_tiles: bool = False,
 ) -> dict:
     """Select current camera LOD and compose its ready render coverage."""
 
@@ -569,20 +559,30 @@ def compose_camera_from_ready_data(
         previous_depth,
     )
     coverage = resolve_lod_coverage(connection, selection)
+    # Render a non-overlapping leaf set. Keep missing[] and the source
+    # coverage intact for scheduling, including when a child is synthetic.
+    synthetic = synthetic_children(
+        connection, coverage["missing"], persist=persist_synthetic_tiles,
+    )
+    visible = set(synthetic)
+    for entry in coverage["coverage"]:
+        if any(target not in synthetic for target in entry["targetIds"]):
+            visible.add(entry["tileId"])
+    ids = sorted(visible, key=require_tile_id)
     composed = {
         "tiles": [],
         "tileCount": 0,
-        "readOnly": not persist_texture_repairs,
+        "readOnly": not (persist_texture_repairs or persist_synthetic_tiles),
         "networkAccess": False,
         "scheduledWork": False,
     }
-    for start in range(0, len(coverage["coverageTileIds"]), MAX_COMPOSE_TILES):
-        batch = compose_tiles_from_ready_data(
-            connection,
-            coverage["coverageTileIds"][start : start + MAX_COMPOSE_TILES],
-            persist_texture_repairs=persist_texture_repairs,
+    for start in range(0, len(ids), MAX_COMPOSE_TILES):
+        batch = compose_tile_batch(
+            connection, ids[start : start + MAX_COMPOSE_TILES],
+            persist_texture_repairs=persist_texture_repairs, synthetic=synthetic,
         )
         composed["tiles"].extend(batch["tiles"])
+    finish_heightmaps(composed["tiles"], camera=True)
     composed["tileCount"] = len(composed["tiles"])
     ox = selection["camera"]["x"] if origin_x is None else _finite_number(
         origin_x, "origin_x"
@@ -593,6 +593,12 @@ def compose_camera_from_ready_data(
     coverage_by_id = {
         tile["tileId"]: tile for tile in coverage["coverage"]
     }
+    for tile_id in synthetic:
+        coverage_by_id[tile_id] = {
+            "depth": require_tile_id(tile_id)[0],
+            "bbox": list(tile_bounds(tile_id, GREENLAND_BBOX)),
+            "targetIds": [tile_id],
+        }
     for tile in composed["tiles"]:
         geometry = coverage_by_id[tile["tileId"]]
         stereo_bbox = geometry["bbox"]

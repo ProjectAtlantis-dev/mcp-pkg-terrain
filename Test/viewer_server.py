@@ -54,6 +54,29 @@ async def viewer_server_offline() -> dict:
             assert not shared.mock_calls
             dashboard.assert_not_awaited()
 
+    offline = (None, {"status": "network_error"})
+    for code, provider in ((401, "imagery"), (403, "coastline")):
+        rejected = (None, {"status": "authentication_error", "httpStatus": code})
+        with (
+            patch.dict(os.environ, {"DATAFORSYNINGEN_TOKEN": "fixture"}),
+            patch("dynamic_functions.Terrain.Server.server._load_environment"),
+            patch(
+                "dynamic_functions.Terrain.dataforsyningen._http_get",
+                side_effect=[rejected] if code == 401 else [offline, rejected],
+            ),
+            patch("dynamic_functions.Terrain.Server.server._ViewerRuntime") as runtime,
+            patch("dynamic_functions.Terrain.Server.server.atlantis.server_shared") as shared,
+        ):
+            try:
+                await start()
+            except RuntimeError as exc:
+                assert provider in str(exc) and str(code) in str(exc)
+                assert "fixture" not in str(exc)
+            else:
+                raise AssertionError("viewer started with rejected credentials")
+            runtime.assert_not_called()
+            assert not shared.mock_calls
+
     route_app = _viewer_app()
     hotload_routes = {
         route.path: route.endpoint.__name__
@@ -62,6 +85,12 @@ async def viewer_server_offline() -> dict:
     }
     with (
         patch.dict(os.environ, {"DATAFORSYNINGEN_TOKEN": "fixture"}),
+        patch("dynamic_functions.Terrain.Server.server._load_environment"),
+        patch(
+            "dynamic_functions.Terrain.dataforsyningen._http_get",
+            side_effect=[offline, (None, {"httpStatus": 503}), (None, {"httpStatus": 429}),
+                         (b"not an image", {"httpStatus": 200})],
+        ),
         patch(
             "dynamic_functions.Terrain.Server.server._update_dashboard",
             new=AsyncMock(),

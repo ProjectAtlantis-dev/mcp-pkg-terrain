@@ -15,7 +15,7 @@ import zlib
 import numpy as np
 from scipy.ndimage import binary_dilation, distance_transform_edt, label
 
-from dynamic_functions.Terrain.Database.tiles import ensure_tile_row
+from dynamic_functions.Terrain.Database.tiles import ensure_tile_row, resample_ancestor
 from dynamic_functions.Terrain.tile_address import format_tile_id, require_tile_id
 
 
@@ -182,62 +182,6 @@ def _sample_point(values: np.ndarray, row: float, column: float) -> np.float32:
     return np.float32(np.sum(np.where(contributing, samples * weights, 0.0)))
 
 
-def _resample_ancestor(
-    values: np.ndarray,
-    source_address: tuple[int, int, int],
-    target_address: tuple[int, int, int],
-    output_shape: tuple[int, int],
-) -> np.ndarray:
-    source_depth, source_col, source_row = source_address
-    target_depth, target_col, target_row = target_address
-    levels = target_depth - source_depth
-    if levels < 0:
-        raise ValueError("target must be a descendant of the bathymetry source")
-    scale = 1 << levels
-    offset_col = target_col - source_col * scale
-    offset_row = target_row - source_row * scale
-    if not (0 <= offset_col < scale and 0 <= offset_row < scale):
-        raise ValueError("target is outside the bathymetry source tile")
-
-    rows = np.linspace(
-        offset_row * (values.shape[0] - 1) / scale,
-        (offset_row + 1) * (values.shape[0] - 1) / scale,
-        output_shape[0],
-    )
-    columns = np.linspace(
-        offset_col * (values.shape[1] - 1) / scale,
-        (offset_col + 1) * (values.shape[1] - 1) / scale,
-        output_shape[1],
-    )
-    r0 = np.floor(rows).astype(np.intp)
-    c0 = np.floor(columns).astype(np.intp)
-    r1 = np.minimum(r0 + 1, values.shape[0] - 1)
-    c1 = np.minimum(c0 + 1, values.shape[1] - 1)
-    rf = (rows - r0)[:, None]
-    cf = (columns - c0)[None, :]
-    samples = (
-        values[np.ix_(r0, c0)],
-        values[np.ix_(r0, c1)],
-        values[np.ix_(r1, c0)],
-        values[np.ix_(r1, c1)],
-    )
-    weights = (
-        (1.0 - rf) * (1.0 - cf),
-        (1.0 - rf) * cf,
-        rf * (1.0 - cf),
-        rf * cf,
-    )
-    output = np.zeros(output_shape, dtype=np.float64)
-    invalid = np.zeros(output_shape, dtype=bool)
-    for sample, weight in zip(samples, weights):
-        finite = np.isfinite(sample)
-        contributing = weight > 1e-12
-        invalid |= contributing & ~finite
-        output += np.where(finite, sample, 0.0) * weight
-    output[invalid] = np.nan
-    return output.astype(np.float32)
-
-
 def _axis_candidates(value: float, lower: int, upper: int):
     nearest = int(round(value))
     if abs(value - nearest) <= 1e-10:
@@ -326,7 +270,7 @@ def read_bathymetry(
         blob = ancestor_rows.get(source_id)
         if blob is None:
             continue
-        return _resample_ancestor(
+        return resample_ancestor(
             _decode_row(source_id, blob),
             require_tile_id(source_id),
             target,

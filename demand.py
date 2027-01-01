@@ -74,7 +74,7 @@ _SQL_CHUNK = 500
 # Worker callbacks are captured by the shared coordinator across hot reloads.
 # Bump the key whenever acquisition behavior changes so new camera demand cannot
 # keep invoking a stale worker from the previous module generation.
-_REGISTRY_KEY = "Terrain.demand.registry.v8"
+_REGISTRY_KEY = "Terrain.demand.registry.v9"
 DEFAULT_RETRY_DELAYS = (2.0, 10.0)
 EXHAUSTED_RECLAIM_DELAY = 60.0
 log = logging.getLogger("terrain.demand")
@@ -827,8 +827,8 @@ def _coastline_worker(tile_id: str) -> dict:
             db(),
             tile_id,
             mask,
-            COASTLINE_SOURCE,
-            COASTLINE_VERSION,
+            acquisition.get("source", COASTLINE_SOURCE),
+            int(acquisition.get("version", COASTLINE_VERSION)),
             acquisition_dates=acquisition["acquisitionDates"],
         )
     return {"tileId": tile_id, "written": written, **acquisition}
@@ -1033,10 +1033,12 @@ def demand_candidates(
     ready_dem = _present_ids(connection, "dem", dem_ids)
     ready_domain_dem = _present_ids(connection, "dem", domain_ids)
     ready_texture = _present_ids(connection, "textures", domain_ids)
+    # Prioritize the shoreline under the camera independently of coarse
+    # elevation and imagery prefill.
     water_targets = list(
         dict.fromkeys(
             _contract_tile_id(tile_id)
-            for tile_id in domain_ids
+            for tile_id in [*cures, *domain_ids]
             if tile_id in ready_domain_dem
         )
     )
@@ -1339,30 +1341,21 @@ def _browser_pipeline_fields(demand: dict) -> dict:
         )
         return active, pending, retryable
 
-    dem_active, dem_pending, dem_retryable = counts("dem")
+    dem_active, dem_pending, _ = counts("dem")
     texture_active, texture_pending, texture_retryable = counts("texture")
     coastline_active, coastline_pending, _ = counts("coastline")
     hydro_active, hydro_pending, _ = counts("hydrography")
     connectivity_active, connectivity_pending, _ = counts("connectivity")
     bathymetry_active, bathymetry_pending, _ = counts("bathymetry")
-    dem_actionable = bool(dem_active or dem_pending or dem_retryable)
-    dem_retry_at = [
-        failure["retryAt"]
-        for failure in lanes["dem"]["failures"].values()
-        if failure.get("claimed")
-        and failure.get("retryable")
-        and isinstance(failure.get("retryAt"), (int, float))
-    ]
-    dem_retry_after_ms = (
-        max(1, int((min(dem_retry_at) - time.time()) * 1000))
-        if dem_retry_at and not (dem_active or dem_pending)
-        else None
-    )
+    # The viewer uses the compact elevation schedule for its next fetch.
+    # Bathymetry can change samples after the DEM and mask lanes go idle.
+    dem_actionable = bool(dem_active or dem_pending or bathymetry_active or bathymetry_pending)
+    retry_after_ms = polling["retryAfterMs"] if polling["nextAction"] == "retry" else None
     return {
         "downloading": lanes["dem"]["claimedActive"],
         "polling": polling,
         "demActionable": dem_actionable,
-        "demRetryAfterMs": dem_retry_after_ms,
+        "demRetryAfterMs": retry_after_ms,
         "texFetching": texture_active + texture_pending,
         "texRetryQueue": texture_retryable,
         "texStatusCounts": {},
@@ -1408,6 +1401,7 @@ def compose_camera_demand_binary_from_ready_data(
         # browser already holds the texture and never downloads it again.
         # Standalone composition and bathymetry probes remain read-only.
         persist_texture_repairs=demand_origin == "viewer",
+        persist_synthetic_tiles=demand_origin == "viewer",
     )
     selection = select_lod_tiles(
         camera_x,
@@ -1417,9 +1411,10 @@ def compose_camera_demand_binary_from_ready_data(
         altitude,
         previous_depth,
     )
+    selection["missing"] = composition["missing"]
     selection["coverage"] = [
         {
-            "tileId": tile["tileId"],
+            "tileId": tile["dem"].get("resolvedTileId") or tile["tileId"],
             "targetIds": tile.get("targetIds", []),
         }
         for tile in composition["tiles"]

@@ -43,6 +43,7 @@ from dynamic_functions.Terrain.Test.effective_heightmap import (
 from dynamic_functions.Terrain.Test.hydrography import hydrography_offline
 from dynamic_functions.Terrain.Test.http_adapter import http_adapter_offline
 from dynamic_functions.Terrain.Test.parent_fallback import parent_fallback
+from dynamic_functions.Terrain.Test.terrain_seams import terrain_seams_offline
 from dynamic_functions.Terrain.Test.ocean_texture_cache import ocean_texture_cache_offline
 from dynamic_functions.Terrain.Test.ocean_texture import ocean_texture_offline
 from dynamic_functions.Terrain.Test.ocean_texture_serving import ocean_texture_serving_offline
@@ -187,6 +188,7 @@ def terrain_regression() -> dict:
         lambda: coastline_offline(_DEM_TILE),
         lambda result: {
             "orientation": result["southFirstOrientation"],
+            "wmsSeaMask": result["wmsSeaMask"],
             "firstWrite": result["firstWrite"],
             "duplicateWrite": result["duplicateWrite"] is False,
             "exactRoundTrip": result["exactRoundTrip"],
@@ -329,6 +331,8 @@ def terrain_regression() -> dict:
                 "pastContractParity",
                 "altitudeParity",
                 "hysteresisHeld",
+                "refinesWithoutReload",
+                "ascentHoldsActualLeaves",
                 "stableSelection",
                 "twoToOneBalanced",
                 "pureSelection",
@@ -409,6 +413,7 @@ def terrain_regression() -> dict:
         lambda result: result,
     )
     run("camera_cure_offline", camera_cure_offline, lambda result: result)
+    run("terrain_seams_offline", terrain_seams_offline, lambda result: result)
     run("coverage_cure_offline", coverage_cure_offline, lambda result: result)
     run("http_adapter_offline", http_adapter_offline, lambda result: result)
     run(

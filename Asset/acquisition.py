@@ -1,4 +1,4 @@
-"""Acquire Asiaq assets from viewer coordinates into the MCP-owned catalog."""
+"""Acquire settlement and open-land assets from viewer coordinates."""
 from __future__ import annotations
 
 import datetime
@@ -15,7 +15,7 @@ import atlantis
 from pyproj import Transformer
 
 from dynamic_functions.Terrain.Asset import database as assets
-from dynamic_functions.Terrain.Asset import rebuild
+from dynamic_functions.Terrain.Asset import open_land, rebuild
 from dynamic_functions.Terrain.Asset.settlements import SETTLEMENTS
 from dynamic_functions.Terrain.Database import database as terrain
 from dynamic_functions.Terrain.Database.tiles import (
@@ -28,13 +28,14 @@ from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
 from dynamic_functions.Terrain.tile_address import tile_bounds
 
 _HERE = Path(__file__).resolve().parent
-_REGISTRY_KEY = 'Terrain.Asset.coordinate_demand.v1'
+_REGISTRY_KEY = 'Terrain.Asset.coordinate_demand.v4'
 _INIT_LOCK = threading.Lock()
 # The full source catalog is a spatial lookup, never a configured-town allowlist.
 _CENTRES = tuple((folder, *to_stereo(lat, lon)) for folder, lat, lon in SETTLEMENTS)
 _FOLDERS = {folder for folder, _, _ in SETTLEMENTS}
 # Include town outskirts even when the catalog centre is outside the query box.
 _SETTLEMENT_PAD_M = 5000.0
+_SETTLEMENT_PREFETCH_M = 30000.0
 _GROUND_DEPTH = 12
 
 
@@ -45,14 +46,17 @@ def nearby_settlements(qx: float, qy: float, max_range: float) -> list[str]:
     return [folder for distance, folder in sorted(
         (math.hypot(cx - qx, cy - qy), folder)
         for folder, cx, cy in _CENTRES
-        if abs(cx - qx) <= radius and abs(cy - qy) <= radius
+        if math.hypot(cx - qx, cy - qy) <= _SETTLEMENT_PREFETCH_M
+        or (abs(cx - qx) <= radius and abs(cy - qy) <= radius)
     )]
 
 
 def settlement_loaded(connection: sqlite3.Connection, code: str) -> bool:
+    # Range scan the primary key. The backtick immediately follows the
+    # underscore in SQLite's binary collation.
     counts = dict(connection.execute(
-        'SELECT type, COUNT(*) FROM assets WHERE substr(id,1,?)=? GROUP BY type',
-        (len(code) + 1, code + '_'),
+        'SELECT type, COUNT(*) FROM assets WHERE id>=? AND id<? GROUP BY type',
+        (code + '_', code + '`'),
     ))
     has_receipts = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_imports'"
@@ -157,21 +161,6 @@ def _ground_samples(archive, members, code, transformer) -> dict[str, float]:
     return samples
 
 
-def _write_json(path: Path, value, *, compact: bool = False) -> None:
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    try:
-        temporary.write_text(json.dumps(
-            value,
-            ensure_ascii=False,
-            sort_keys=compact,
-            separators=(',', ':') if compact else None,
-            indent=None if compact else 2,
-        ) + '\n')
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def acquire_settlement(folder: str) -> dict:
     """Fetch and import one complete package; network work stays off HTTP threads."""
     archive_path = _download_archive(folder)
@@ -184,50 +173,25 @@ def acquire_settlement(folder: str) -> dict:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with assets.connection_lock():
             connection = assets.db()
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS asset_imports ('
-                'settlement TEXT PRIMARY KEY, layer_counts TEXT NOT NULL, updated_at TEXT NOT NULL)'
-            )
-            enabled = dict(connection.execute(
-                'SELECT id,enabled FROM assets WHERE substr(id,1,?)=?',
-                (len(code) + 1, code + '_'),
-            ))
-            try:
-                connection.execute(
-                    "DELETE FROM assets WHERE substr(id,1,?)=? AND type IN ('BYGNING','VEJMIDTE','STIMIDTE')",
-                    (len(code) + 1, code + '_'),
-                )
-                counts = {'BYGNING': rebuild._ingest_buildings(
+            with connection:
+                counts = rebuild.replace_settlement(
                     connection, archive, members, code, transformer, samples, now,
-                )}
-                counts.update(rebuild._ingest_roads(connection, archive, members, code, transformer, now))
-                connection.executemany('UPDATE assets SET enabled=? WHERE id=?',
-                    [(value, asset_id) for asset_id, value in enabled.items()])
-                rebuild.record_import(connection, code, counts, now)
-                # This is rebuild inventory, automatically extended by acquisition.
-                # Persist source inputs before marking the DB import complete.
-                metadata_path = _HERE / 'metadata.json'
-                samples_path = _HERE / 'building_ground_samples.json'
-                metadata = rebuild._read_metadata(metadata_path)
-                registry = json.loads(samples_path.read_text())
-                rebuild._read_ground_samples(samples_path)
-                registry['samples'].update(samples)
-                metadata['grundkortSettlements'] = sorted(set(metadata['grundkortSettlements']) | {code})
-                _write_json(samples_path, registry, compact=True)
-                _write_json(metadata_path, metadata)
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+                )
     return {'settlement': code, 'layerCounts': counts,
             'archiveSha256': hashlib.sha256(archive_path.read_bytes()).hexdigest()}
+
+
+def _acquire_item(item: str) -> dict:
+    if item.startswith((open_land.BLOCK, open_land.GROUND)):
+        return open_land.acquire(item, _GROUND_DEPTH, _ground_tile)
+    return acquire_settlement(item)
 
 
 def _lane() -> DemandLane:
     with _INIT_LOCK:
         lane = atlantis.server_shared.get(_REGISTRY_KEY)
         if lane is None:
-            lane = DemandLane('assets', acquire_settlement, 1)
+            lane = DemandLane('assets', _acquire_item, 1)
             atlantis.server_shared.set(_REGISTRY_KEY, lane)
         return lane
 
@@ -239,9 +203,14 @@ def request_for_point(qx: float, qy: float, max_range: float) -> dict:
         connection = assets.db()
         missing = [folder for folder in folders
                    if not settlement_loaded(connection, folder.split('_')[0])]
-    state = _lane().replace_pending(missing)
-    failures = {folder: failure for folder, failure in state['failures'].items() if folder in missing}
+        in_town = any(abs(cx - qx) <= max_range + _SETTLEMENT_PAD_M
+                      and abs(cy - qy) <= max_range + _SETTLEMENT_PAD_M
+                      for _, cx, cy in _CENTRES)
+        rural = [] if in_town else open_land.pending(connection, qx, qy, max_range, settlement_loaded)
+    jobs = [*rural, *missing]
+    state = _lane().replace_pending(jobs)
+    failures = {key: failure for key, failure in state['failures'].items() if key in jobs}
     pending = bool(state['claimedActiveCount'] or state['pendingCount']
                    or any(failure.get('retryable') for failure in failures.values()))
-    return {'settlements': missing, 'failures': failures, 'shouldPoll': pending,
+    return {'settlements': missing, 'openLand': rural, 'failures': failures, 'shouldPoll': pending,
             'status': 'loading' if pending else ('error' if failures else 'ready')}

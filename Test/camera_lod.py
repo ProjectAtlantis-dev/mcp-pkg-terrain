@@ -72,6 +72,15 @@ def camera_lod_offline() -> dict:
     camera_x = (camera_bbox[0] + camera_bbox[2]) / 2.0
     camera_y = (camera_bbox[1] + camera_bbox[3]) / 2.0
     selection = select_lod_tiles(camera_x, camera_y, 16000.0, 12)
+    # Replay the stationary camera immediately before the manual reload.
+    params = (-309901.7, -2834522.8, 20000.0, 16)
+    descending = select_lod_tiles(*params, 1267.6, 11)
+    reloaded = select_lod_tiles(*params, 1267.6)
+    ascending = select_lod_tiles(*params, 1400.0, 12)
+    # Replay the 2:1 balance split of 8-84-48 where SW child 9-168-96 lies
+    # slightly past max_range and must still be emitted to preserve footprint.
+    balanced_rim = select_lod_tiles(-328764.9, -2827811.3, 20000.0, 12, 1208.0)
+    balanced_rim_ids = set(balanced_rim["tileIds"])
     selection_digest = hashlib.sha256(
         "\n".join(selection["tileIds"]).encode("ascii")
     ).hexdigest()
@@ -186,11 +195,25 @@ def camera_lod_offline() -> dict:
                 for altitude, expected in altitude_cases.items()
             ),
             "hysteresisHeld": altitude_depth_cap(700.0, 13, 13) == 13,
+            "refinesWithoutReload": descending["depthCap"] == 12
+            and descending["tileIds"] == reloaded["tileIds"],
+            "ascentHoldsActualLeaves": ascending["depthCap"] == 12
+            and ascending["tileIds"] == descending["tileIds"],
             "stableSelection": bool(
                 selection["tileCount"] == 259
                 and selection_digest == _EXPECTED_SELECTION_DIGEST
             ),
             "twoToOneBalanced": selection["twoToOneBalanced"],
+            "balancedSplitsKeepAllFourChildren": bool(
+                balanced_rim["twoToOneBalanced"]
+                and "8-84-48" not in balanced_rim_ids
+                and {
+                    "9-168-96",
+                    "9-168-97",
+                    "9-169-96",
+                    "9-169-97",
+                }.issubset(balanced_rim_ids)
+            ),
             "pureSelection": bool(
                 selection["pure"]
                 and selection["databaseAccess"] is False

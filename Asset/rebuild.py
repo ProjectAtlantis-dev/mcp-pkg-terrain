@@ -274,7 +274,8 @@ def _store_metadata(connection: sqlite3.Connection, metadata: dict[str, Any]) ->
         "structure_definition": metadata["structureDefinition"],
     }
     connection.executemany(
-        "INSERT INTO asset_metadata(key,value) VALUES (?,?)",
+        "INSERT INTO asset_metadata(key,value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [(key, _json(value)) for key, value in values.items()],
     )
 
@@ -307,8 +308,6 @@ def _seed_assets(
             ),
         )
         counts[metadata["vehicleAssetType"]] += 1
-    if not counts[metadata["vehicleAssetType"]]:
-        raise AssetRebuildError("metadata contains no seed vehicle instances")
     for seed in metadata["seedStructureInstances"]:
         if not isinstance(seed, dict):
             raise AssetRebuildError("every seedStructureInstances entry must be an object")
@@ -375,13 +374,13 @@ def _ingest_buildings(
         center_y = sum(projected_y) / len(projected_y)
         row = attributes[index]
         building_id = f"{settlement}_{row.get('lokal_id', '') or index}"
-        ground = ground_samples.get(building_id)
-        if ground is None:
+        sample = ground_samples.get(building_id)
+        if sample is None or not math.isfinite(sample):
             raise AssetRebuildError(
                 f"building {building_id!r} has no authoritative ground sample"
             )
         roof_minimum = min(elevations)
-        ground = min(ground, roof_minimum - 0.5)
+        ground = min(sample, roof_minimum - 0.5)
         ring_3413 = [
             [round(x, 2), round(y, 2), round(z, 2)]
             for x, y, z in zip(projected_x, projected_y, elevations)
@@ -487,6 +486,25 @@ def _ingest_roads(
     return counts
 
 
+def replace_settlement(connection, archive, members, code, transformer, samples, now):
+    """Replace one town, including measurements and receipt, in the caller's transaction."""
+    prefix = (len(code) + 1, code + "_")
+    disabled = connection.execute(
+        "SELECT id FROM assets WHERE substr(id,1,?)=? AND enabled=0", prefix
+    ).fetchall()
+    connection.execute(
+        "DELETE FROM assets WHERE substr(id,1,?)=? AND type IN ('BYGNING','VEJMIDTE','STIMIDTE')",
+        prefix,
+    )
+    counts = {BUILDING_LAYER: _ingest_buildings(
+        connection, archive, members, code, transformer, samples, now,
+    )}
+    counts.update(_ingest_roads(connection, archive, members, code, transformer, now))
+    connection.executemany("UPDATE assets SET enabled=0 WHERE id=?", disabled)
+    record_import(connection, code, counts, now)
+    return counts
+
+
 def build_catalog(
     output_path: Path,
     source_directory: Path = DEFAULT_SOURCE_DIRECTORY,
@@ -541,22 +559,11 @@ def build_catalog(
                 transformer = Transformer.from_crs(
                     _source_epsg(prj), 3413, always_xy=True
                 )
-                building_count = _ingest_buildings(
-                    connection,
-                    archive,
-                    members,
-                    settlement,
-                    transformer,
-                    ground_samples,
-                    now,
+                settlement_counts = replace_settlement(
+                    connection, archive, members, settlement, transformer, ground_samples, now,
                 )
-                counts[BUILDING_LAYER] += building_count
-                road_counts = _ingest_roads(
-                    connection, archive, members, settlement, transformer, now
-                )
-                for layer, count in road_counts.items():
-                    counts[layer] += count
-                record_import(connection, settlement, {BUILDING_LAYER: building_count, **road_counts}, now)
+                for layer, count in settlement_counts.items():
+                    counts[layer] = counts.get(layer, 0) + count
         connection.commit()
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":

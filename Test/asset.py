@@ -35,6 +35,7 @@ async def asset_lifecycle() -> dict:
                     missing_catalog_rejected = False
             started = await assets.start()
             running_ux = assets.ux_status()
+            assert not list(database_path.parent.glob("*.json"))
             connection = assets.db()
             connection.executemany(
                 """

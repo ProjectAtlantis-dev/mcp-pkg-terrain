@@ -193,8 +193,11 @@ def query_buildings(qx: float, qy: float, max_range: float, ox: float, oy: float
     connection = _connect_read_only(path)
     try:
         rows = connection.execute(
-            "SELECT id,properties FROM assets WHERE type=? AND enabled=1 "
-            "AND cx BETWEEN ? AND ? AND cy BETWEEN ? AND ? LIMIT 20000",
+            "SELECT id,properties FROM assets AS a WHERE type IN (?, 'GL50_BUILDING') AND enabled=1 "
+            "AND cx BETWEEN ? AND ? AND cy BETWEEN ? AND ? "
+            "AND (a.type='BYGNING' OR (a.z IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM assets AS b WHERE b.type='BYGNING' AND "
+            "b.cx BETWEEN a.cx-30 AND a.cx+30 AND b.cy BETWEEN a.cy-30 AND a.cy+30))) LIMIT 20000",
             (_BUILDING_TYPE, qx - max_range, qx + max_range, qy - max_range, qy + max_range),
         ).fetchall()
     except sqlite3.Error as exc:
@@ -229,6 +232,8 @@ def query_buildings(qx: float, qy: float, max_range: float, ox: float, oy: float
                 "id": str(asset_id),
                 "groundZ": float(props["groundZ"]),
                 "ring": relative,
+                **({"synthetic": props["synthetic"], "source": "GL50"}
+                   if "synthetic" in props else {}),
             })
     return buildings, "asset_catalog"
 
@@ -250,6 +255,8 @@ def encode_buildings_response(
             "groundZ": building["groundZ"],
             "ringBytes": len(blob),
         }
+        if "synthetic" in building:
+            entry.update(synthetic=building["synthetic"], source=building["source"])
         entries.append(entry)
         blobs.append(blob)
     entries_json = json.dumps(entries, separators=(",", ":"), sort_keys=True).encode("utf-8")

@@ -462,6 +462,15 @@ async def _buildings(request: Request) -> Response:
         buildings, source = await run_in_threadpool(
             query_buildings, qx, qy, max_range, ox, oy
         )
+        if acquisition["status"] == "error" and not buildings:
+            # A successful empty response stops the viewer's stationary
+            # camera retries. Preserve usable nearby buildings on partial failure.
+            log.error("Building acquisition failed: %s", acquisition["failures"])
+            return JSONResponse(
+                {"error": "building_acquisition_failed", "buildingsAcquisition": acquisition},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
         payload = encode_buildings_response(
             buildings, qx=qx, qy=qy, ox=ox, oy=oy, source=source, acquisition=acquisition
         )

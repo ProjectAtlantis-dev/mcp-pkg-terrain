@@ -103,6 +103,7 @@ def create(db: sqlite3.Connection) -> None:
             ON bathymetry(source, version);
         """
     )
+    ensure_synthetic_tiles(db)
     tile_columns = {
         row[1] for row in db.execute("PRAGMA table_info(tiles)").fetchall()
     }
@@ -113,3 +114,23 @@ def create(db: sqlite3.Connection) -> None:
         if "acquisition_dates" not in columns:
             db.execute(f"ALTER TABLE {table} ADD COLUMN acquisition_dates TEXT")
     db.commit()
+
+
+def ensure_synthetic_tiles(db: sqlite3.Connection) -> None:
+    """Also usable on an already-open sidecar connection after a code reload."""
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS synthetic_tiles (
+            tile_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL CHECK (source = 'parent_resampled'),
+            ancestor_id TEXT NOT NULL REFERENCES tiles(tile_id) ON DELETE CASCADE,
+            ancestor_updated_at TEXT NOT NULL,
+            heightmap BLOB NOT NULL
+        )
+    """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS retire_synthetic_tile
+        AFTER UPDATE OF heightmap ON tiles WHEN NEW.heightmap IS NOT NULL
+        BEGIN
+            DELETE FROM synthetic_tiles WHERE tile_id = NEW.tile_id;
+        END;
+    """)

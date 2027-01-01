@@ -7,14 +7,17 @@ its SQLite data and HTTP sidecar; the Atlantis MCP host runs independently.
 
 1. Create the git-ignored `Terrain/.env` with `DATAFORSYNINGEN_TOKEN`.
    The file must exist even if the token is already in the environment.
-   Add `DATAFORSYNINGEN_FTP_USER` and `DATAFORSYNINGEN_FTP_PASS` for GTK50 downloads.
+   Coastline acquisition uses local GTK50 blocks where available and otherwise
+   requests the transparent `hav,isfjord` layers from `gl_forvaltning`.
 2. Install the EGM2008 geoid grid in the Python environment running Atlantis:
    `projsync --file us_nga_egm08_25.tif`.
 3. Call `Terrain/Server/start` through Atlantis. The default bind is
    `127.0.0.1:5180`; `status` and `stop` live in the same folder.
 
 Each start reloads `.env`, overriding matching process environment values,
-and requires a nonblank token even when imagery is cached. The sidecar serves
+and requires a nonblank token even when imagery is cached. Explicit login
+rejections from imagery or coastline probes block startup. An unavailable
+provider logs a warning and cached terrain remains available. The sidecar serves
 the viewer API; configure the viewer's proxy separately if its target differs.
 Check `/health` for HTTP availability and `/api/demand-status` for acquisition
 progress. Server logs are in `python-server/runServer.log`.
@@ -31,15 +34,29 @@ progress. Server logs are in `python-server/runServer.log`.
   invalid data and configuration errors require intervention.
 - Acquisition dates describe source evidence, not cache freshness. Unknown
   dates stay unknown, and older cached rows are not automatically backfilled.
+- Live camera requests cache missing leaves in `synthetic_tiles` with source
+  `parent_resampled` and a measured ancestor ID. These leaves remain eligible
+  for acquisition. Writing the measured DEM retires its placeholder in the
+  same transaction. Each response applies the latest available shoreline and
+  seafloor, then resolves shared edges before calculating heightmap digests.
+  The original DEMs and masks remain intact.
 - Ocean-gap repair is derived imagery, enabled beyond the former trial area.
   Serving may persist a separate repair cache; original provider images stay
   intact. Repairs depend on available coastline and imagery evidence and are
   a heuristic, not a provider NoData mask. Corrected `.jpg` responses contain
   PNG bytes: honor `Content-Type`. `X-Tex-Repair` identifies the repair version.
 
-Live terrain and asset databases are untracked. Asset rebuilds require local
-source archives, metadata, and measured building-ground samples; an existing
-catalog alone is not a complete rebuild source.
+Live terrain and asset databases are untracked. `Terrain/Asset/start` opens or
+creates `Asset/assets.db` on first use. Greenland data is acquired on the fly
+with a one-off ground sample on upsert, without writing JSON sidecars.
+
+The camera requests Asiaq settlement packages within 30 km. Outside town
+coverage it also requests GL50 building records for the view. The loader
+checks `Coastline/blocks` and `Asset/grundkort` before attempting Dataforsyningen
+FTPS with `DATAFORSYNINGEN_FTP_USER` and `DATAFORSYNINGEN_FTP_PASS`. GL50
+points get synthetic 10 × 8 m footprints. Unknown heights default to 5 m.
+Approximations are marked synthetic and appear only after a measured terrain
+sample is available. Nearby surveyed Asiaq buildings take precedence.
 
 ## Verification and details
 

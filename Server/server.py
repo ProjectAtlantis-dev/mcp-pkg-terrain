@@ -1,12 +1,17 @@
 """Visible lifecycle controls for the Terrain viewer HTTP sidecar."""
 
+import asyncio
 import logging
 import time
 
 import atlantis
 
 from dynamic_functions.Terrain.Database.database import _update_dashboard
-from dynamic_functions.Terrain.dataforsyningen import _require_token
+from dynamic_functions.Terrain.coastline import _verify_coastline_provider
+from dynamic_functions.Terrain.dataforsyningen import (
+    _require_token,
+    _verify_imagery_provider,
+)
 from dynamic_functions.Terrain.terrain_config import _load_environment
 from dynamic_functions.Terrain.viewer_server import (
     _RUNTIME_KEY,
@@ -32,13 +37,25 @@ def _validated_bind(host: str, port: int) -> tuple[str, int]:
     return host.strip(), parsed_port
 
 
+def _verify_providers(token: str) -> None:
+    """Pull a live probe from imagery and coastline providers before starting."""
+
+    _verify_imagery_provider(token)
+    _verify_coastline_provider()
+
+
 @visible
 async def start(host: str = "127.0.0.1", port: int = 5180) -> dict:
     """Start the viewer HTTP sidecar without modifying the MCP host."""
 
     bind_host, bind_port = _validated_bind(host, port)
     _load_environment()
-    _require_token()
+    try:
+        token = _require_token()
+        await asyncio.to_thread(_verify_providers, token)
+    except RuntimeError as exc:
+        log.error("viewer sidecar refused to start: %s", exc)
+        raise
     current = atlantis.server_shared.get(_RUNTIME_KEY)
     if current is not None and current.thread.is_alive():
         current_status = current.status()
@@ -53,6 +70,9 @@ async def start(host: str = "127.0.0.1", port: int = 5180) -> dict:
         log.info(
             "viewer sidecar already running at %s",
             current_status["url"],
+        )
+        await atlantis.client_log(
+            f"Terrain server already running at {current_status['url']}"
         )
         await _update_dashboard()
         return {
@@ -80,6 +100,9 @@ async def start(host: str = "127.0.0.1", port: int = 5180) -> dict:
         detail = current_status["error"] or "startup timed out or bind failed"
         raise RuntimeError(f"terrain viewer server failed to start: {detail}")
     log.info("viewer sidecar started at %s", current_status["url"])
+    await atlantis.client_log(
+        f"Terrain server started at {current_status['url']}"
+    )
     await _update_dashboard()
     return {
         "started": True,

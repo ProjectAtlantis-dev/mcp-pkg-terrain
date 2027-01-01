@@ -3,6 +3,7 @@
 import base64
 import struct
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -15,6 +16,46 @@ from dynamic_functions.Terrain.Asset.database import ux_status as asset_ux_statu
 from dynamic_functions.Terrain.Server.server import status as server_status
 
 VIEWER_BASE_URL = "http://localhost:5173"
+DEFAULT_SERVER_PORT = 5180
+
+
+def _port_badge_styles(scope: str, state: str) -> str:
+    """Shared recessed instrument-readout styling for a port badge."""
+    if state == "on":
+        text_color = "#d1fae5"
+        text_glow = "0 0 6px rgba(34, 197, 94, 0.45)"
+    elif state == "degraded":
+        text_color = "#fef3c7"
+        text_glow = "0 0 6px rgba(245, 158, 11, 0.45)"
+    else:
+        text_color = "rgba(180, 184, 190, 0.55)"
+        text_glow = "none"
+    return f"""
+  {scope} .terrain-status-right {{
+    justify-self: end;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }}
+  {scope} .terrain-port-badge {{
+    display: inline-flex;
+    align-items: center;
+    padding: 2.5px 6px;
+    background: rgba(20, 22, 26, 0.8);
+    border: 1px solid;
+    border-color: rgba(14, 14, 14, 0.88) rgba(232, 232, 232, 0.34) rgba(238, 238, 238, 0.4) rgba(14, 14, 14, 0.82);
+    border-radius: 2px;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.78);
+    color: {text_color};
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.05em;
+    line-height: 1;
+    text-shadow: {text_glow};
+    user-select: all;
+  }}"""
 
 
 def _probe_viewer_health() -> tuple[str, str]:
@@ -51,6 +92,13 @@ def _viewer_status_bar() -> str:
         light_color = "#ef4444"
         light_glow = "239, 68, 68"
     safe_detail = detail.replace('"', "&quot;")
+    viewer_port = urllib.parse.urlparse(VIEWER_BASE_URL).port
+    port_text = f":{viewer_port}" if viewer_port is not None else ""
+    port_html = (
+        f'<span class="terrain-port-badge" aria-label="port {viewer_port}">{port_text}</span>'
+        if port_text
+        else ""
+    )
 
     return f"""
 <style>
@@ -79,8 +127,8 @@ def _viewer_status_bar() -> str:
       0 -1px 0 rgba(0, 0, 0, 0.72),
       0 1px 0 rgba(255, 255, 255, 0.52);
   }}
+  {_port_badge_styles(f"#terrain-viewer-status-{uid}", state)}
   #terrain-viewer-status-{uid} .terrain-viewer-light {{
-    justify-self: end;
     width: 34px;
     height: 5px;
     background: {light_color};
@@ -92,7 +140,10 @@ def _viewer_status_bar() -> str:
 </style>
 <div id="terrain-viewer-status-{uid}" aria-label="3D viewer status" title="{safe_detail}">
   <a class="terrain-viewer-label" href="{VIEWER_BASE_URL}/" target="_blank" rel="noopener noreferrer">3D VIEWER</a>
-  <span class="terrain-viewer-light" role="status" aria-label="{state}" title="{safe_detail}"></span>
+  <span class="terrain-status-right">
+    {port_html}
+    <span class="terrain-viewer-light" role="status" aria-label="{state}" title="{safe_detail}"></span>
+  </span>
 </div>
 """
 
@@ -100,14 +151,23 @@ def _viewer_status_bar() -> str:
 def _server_status_bar() -> str:
     """Build the dashboard component for the Terrain viewer server status."""
     uid = uuid.uuid4().hex[:8]
-    running = bool(server_status()["running"])
+    info = server_status()
+    running = bool(info["running"])
+    state = "on" if running else "off"
     if running:
         light_color = "#22c55e"
         light_glow = "34, 197, 94"
     else:
         light_color = "#ef4444"
         light_glow = "239, 68, 68"
-    state_label = "on" if running else "off"
+    port = info.get("port") if running and info.get("port") else DEFAULT_SERVER_PORT
+    url = info.get("url")
+    detail = (
+        f"Terrain server running at {url}"
+        if running and url
+        else f"Terrain server stopped (default port {port})"
+    )
+    safe_detail = detail.replace('"', "&quot;")
 
     return f"""
 <style>
@@ -135,8 +195,8 @@ def _server_status_bar() -> str:
       0 -1px 0 rgba(0, 0, 0, 0.72),
       0 1px 0 rgba(255, 255, 255, 0.52);
   }}
+  {_port_badge_styles(f"#terrain-server-status-{uid}", state)}
   #terrain-server-status-{uid} .terrain-server-light {{
-    justify-self: end;
     width: 34px;
     height: 5px;
     background: {light_color};
@@ -146,9 +206,12 @@ def _server_status_bar() -> str:
       0 0 11px rgba({light_glow}, 0.34);
   }}
 </style>
-<div id="terrain-server-status-{uid}" aria-label="Terrain viewer server status">
+<div id="terrain-server-status-{uid}" aria-label="Terrain viewer server status" title="{safe_detail}">
   <span class="terrain-server-label">TERRAIN SERVER</span>
-  <span class="terrain-server-light" role="status" aria-label="{state_label}"></span>
+  <span class="terrain-status-right">
+    <span class="terrain-port-badge" aria-label="port {port}">:{port}</span>
+    <span class="terrain-server-light" role="status" aria-label="{state}" title="{safe_detail}"></span>
+  </span>
 </div>
 """
 

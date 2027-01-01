@@ -218,6 +218,14 @@ def http_adapter_offline() -> dict:
         "connectivity": _lane(active=("12:generation",)),
     }
     compact = _browser_pipeline_fields({"lanes": lanes})
+    bed_only = _browser_pipeline_fields({"lanes": {
+        "dem": _lane(), "bathymetry": _lane(active=("fjord",)),
+    }})
+    coast_retry = _browser_pipeline_fields({"lanes": {
+        "dem": _lane(), "coastline": _lane(failures={
+            "coast": {"claimed": True, "retryable": True, "retryAt": 1.0},
+        }),
+    }})
 
     return {
         "stereoMapped": bool(
@@ -270,6 +278,9 @@ def http_adapter_offline() -> dict:
             and missing.headers["x-tex-status"] == "fetching"
             and initial_scheduled == ["4-10-10", "4-1-1"]
         ),
+        "pollUntilSeafloorArrives": bed_only["demActionable"],
+        "wakeForCoastlineRetry": not coast_retry["demActionable"]
+        and coast_retry["demRetryAfterMs"] == 1,
         "compactViewerStatus": bool(
             compact["downloading"] == ["dem-a"]
             and compact["demActionable"]

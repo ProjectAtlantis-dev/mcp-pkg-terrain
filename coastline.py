@@ -1,13 +1,12 @@
-"""Explicit GTK50 authoritative coastline acquisition for terrain tiles."""
+"""Acquire coastline masks from local GTK50 blocks or Danish sea polygons."""
 
 from __future__ import annotations
 
 import datetime
 import hashlib
-import os
+import io
 import sqlite3
-import subprocess
-import uuid
+import urllib.parse
 import zlib
 from pathlib import Path
 
@@ -15,11 +14,15 @@ import atlantis
 import numpy as np
 from PIL import Image, ImageDraw
 from pyproj import Transformer
+from rasterio.crs import CRS
+from rasterio.transform import from_bounds as transform_from_bounds
+from rasterio.warp import Resampling, reproject, transform_bounds
 from shapely import wkb as shapely_wkb
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import transform as shapely_transform
 
 from dynamic_functions.Terrain.acquisition_dates import date_range, encode_dates, decode_dates
+from dynamic_functions.Terrain.dataforsyningen import _http_get, _probe_provider, _require_token
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.tiles import ensure_tile_row
 from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
@@ -28,13 +31,15 @@ from dynamic_functions.Terrain.tile_address import require_tile_id, tile_bounds
 
 SOURCE = "gtk50_vector"
 VERSION = 2
+WMS_SOURCE = "dataforsyningen_gl_forvaltning_hav"
+WMS_VERSION = 1
+WMS_ENDPOINT = "https://api.dataforsyningen.dk/wms/gl_forvaltning"
+WMS_LAYERS = "hav,isfjord"
+WMS_CRS = "EPSG:3184"
 GRID_N = 65
 BLOCK_SIZE_M = 100_000
 OVERSAMPLE = 8
 EDGE_PAD_M = 100.0
-FTP_HOST = "ftp.dataforsyningen.dk"
-FTP_DIRECTORY = "/DATABOKS_GROENLAND/Vektor_50000"
-FTP_BASE_URL = f"ftps://{FTP_HOST}{FTP_DIRECTORY}"
 BLOCK_DIR = Path(__file__).with_name("Coastline") / "blocks"
 
 _TO_UTM = Transformer.from_crs(3413, 3184, always_xy=True)
@@ -204,14 +209,12 @@ def _request_spec(tile_id: str) -> dict:
         "source": SOURCE,
         "version": VERSION,
         "credentialEnvironmentVariables": [
-            "DATAFORSYNINGEN_FTP_USER",
-            "DATAFORSYNINGEN_FTP_PASS",
+            "DATAFORSYNINGEN_TOKEN",
         ],
         "blocks": [
             {
                 "blockId": block,
                 "filename": _block_filename(block),
-                "remoteDirectory": FTP_DIRECTORY,
             }
             for block in blocks
         ],
@@ -325,50 +328,137 @@ def _decode_blocks(
     return _rasterize(tuple(request["bbox"]), request["resolution"], parsed)
 
 
-def _credentials() -> tuple[str, str]:
-    username = os.environ.get("DATAFORSYNINGEN_FTP_USER", "").strip()
-    password = os.environ.get("DATAFORSYNINGEN_FTP_PASS", "").strip()
-    if not username or not password:
-        raise RuntimeError(
-            "DATAFORSYNINGEN_FTP_USER and DATAFORSYNINGEN_FTP_PASS are "
-            "required to download GTK50 coastline data. Register at "
-            "https://dataforsyningen.dk/ and set these variables to your account "
-            "username and password in the server environment, then restart the server."
-        )
-    return username, password
+def _wms_bbox(bbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """Transform EPSG:3413 tile bounds to padded EPSG:3184 WMS bounds."""
+
+    transformed = transform_bounds(
+        CRS.from_epsg(3413),
+        CRS.from_epsg(3184),
+        *bbox,
+        densify_pts=21,
+    )
+    width_padding = (transformed[2] - transformed[0]) * 0.05
+    height_padding = (transformed[3] - transformed[1]) * 0.05
+    return (
+        float(transformed[0] - width_padding),
+        float(transformed[1] - height_padding),
+        float(transformed[2] + width_padding),
+        float(transformed[3] + height_padding),
+    )
 
 
-def _download_block(block: str, username: str, password: str) -> Path:
-    """Atomically cache one immutable GTK50 provider block."""
+def _verify_coastline_provider(tile_id: str = "10-348-191") -> None:
+    """Check for an explicit rejection of the coastline credentials."""
 
-    target = _block_path(block)
-    if target.is_file():
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.with_suffix(f".{uuid.uuid4().hex}.part")
+    token = _require_token()
+    wms_bbox = _wms_bbox(tile_bounds(tile_id, GREENLAND_BBOX))
+    params = {
+        "SERVICE": "WMS",
+        "VERSION": "1.3.0",
+        "REQUEST": "GetMap",
+        "LAYERS": WMS_LAYERS,
+        "STYLES": "",
+        "CRS": WMS_CRS,
+        "BBOX": ",".join(str(v) for v in wms_bbox),
+        "WIDTH": 16,
+        "HEIGHT": 16,
+        "FORMAT": "image/png",
+        "TRANSPARENT": "TRUE",
+        "token": token,
+    }
+    _probe_provider("coastline", f"{WMS_ENDPOINT}?{urllib.parse.urlencode(params)}")
+
+
+def _acquire_wms_sea_mask(tile_id: str, request: dict) -> tuple[np.ndarray, dict]:
+    """Fetch pure tidal sea mask from Dataforsyningen gl_forvaltning (hav,isfjord).
+
+    Unlike the composite cartographic map, requesting only the ``hav,isfjord``
+    layers with ``TRANSPARENT=TRUE`` returns pure sea polygons with no text
+    labels, contours, inland lakes, rivers, or glaciers.
+    """
+
+    token = _require_token()
+    x0, y0, x1, y1 = (float(v) for v in request["bbox"])
+    terrain_bbox = (x0, y0, x1, y1)
+    wms_bbox = _wms_bbox(terrain_bbox)
+    resolution = int(request["resolution"])
+    sample_resolution = resolution * OVERSAMPLE
+    params = {
+        "SERVICE": "WMS",
+        "VERSION": "1.3.0",
+        "REQUEST": "GetMap",
+        "LAYERS": WMS_LAYERS,
+        "STYLES": "",
+        "CRS": WMS_CRS,
+        "BBOX": ",".join(str(v) for v in wms_bbox),
+        "WIDTH": sample_resolution,
+        "HEIGHT": sample_resolution,
+        "FORMAT": "image/png",
+        "TRANSPARENT": "TRUE",
+        "token": token,
+    }
+    payload, response = _http_get(f"{WMS_ENDPOINT}?{urllib.parse.urlencode(params)}")
+    if payload is None:
+        status = response.get("status", "provider_error")
+        http_status = response.get("httpStatus")
+        message = f"Dataforsyningen coastline {tile_id}: {status} (HTTP {http_status})"
+        if status in {"network_error", "transient_error", "rate_limited"}:
+            raise ConnectionError(message)
+        raise RuntimeError(message)
     try:
-        subprocess.run(
-            [
-                "curl",
-                "-sS",
-                "--fail",
-                "--max-time",
-                "600",
-                "--user",
-                f"{username}:{password}",
-                f"{FTP_BASE_URL}/{_block_filename(block)}",
-                "-o",
-                str(staging),
-            ],
-            check=True,
-        )
-        # Parse before publishing so corrupt/truncated downloads never become
-        # valid cache entries.
-        _read_block(staging)
-        staging.replace(target)
-        return target
-    finally:
-        staging.unlink(missing_ok=True)
+        with Image.open(io.BytesIO(payload)) as image:
+            if image.format != "PNG" or image.size != (sample_resolution, sample_resolution):
+                raise ValueError(f"unexpected gl_forvaltning image format or size for {tile_id}")
+            # Converting an ordinary RGB map to RGBA invents an all-wet mask.
+            if "A" not in image.getbands() and "transparency" not in image.info:
+                raise ValueError(f"gl_forvaltning coastline missing transparency for {tile_id}")
+            alpha = np.asarray(image.convert("RGBA").getchannel("A"), dtype=np.uint8)
+    except (OSError, TypeError) as exc:
+        raise ValueError(f"corrupt gl_forvaltning coastline image for {tile_id}") from exc
+
+    dx = (terrain_bbox[2] - terrain_bbox[0]) / (resolution - 1)
+    dy = (terrain_bbox[3] - terrain_bbox[1]) / (resolution - 1)
+    source_transform = transform_from_bounds(
+        wms_bbox[0], wms_bbox[1], wms_bbox[2], wms_bbox[3],
+        sample_resolution, sample_resolution,
+    )
+    destination_transform = transform_from_bounds(
+        terrain_bbox[0] - dx / 2.0,
+        terrain_bbox[1] - dy / 2.0,
+        terrain_bbox[2] + dx / 2.0,
+        terrain_bbox[3] + dy / 2.0,
+        sample_resolution,
+        sample_resolution,
+    )
+    destination = np.zeros((sample_resolution, sample_resolution), dtype=np.uint8)
+    reproject(
+        source=alpha,
+        destination=destination,
+        src_transform=source_transform,
+        src_crs=CRS.from_epsg(3184),
+        dst_transform=destination_transform,
+        dst_crs=CRS.from_epsg(3413),
+        resampling=Resampling.nearest,
+    )
+    fractions = (destination > 127).reshape(
+        resolution, OVERSAMPLE, resolution, OVERSAMPLE,
+    ).mean(axis=(1, 3))
+    mask = np.flipud(fractions >= 0.5)
+    digest = hashlib.sha256(mask.astype(np.uint8).tobytes()).hexdigest()
+    return mask, {
+        **request,
+        "dataset": "gl_forvaltning",
+        "layers": WMS_LAYERS,
+        "source": WMS_SOURCE,
+        "version": WMS_VERSION,
+        "status": "success",
+        "httpStatus": response.get("httpStatus"),
+        "blockCount": 0,
+        "acquisitionDates": date_range([], source="gl_forvaltning:hav,isfjord", scope="tile"),
+        "waterCount": int(mask.sum()),
+        "landCount": int(mask.size - mask.sum()),
+        "digest": digest,
+    }
 
 
 def _acquire_mask(tile_id: str) -> tuple[np.ndarray, dict]:
@@ -376,28 +466,22 @@ def _acquire_mask(tile_id: str) -> tuple[np.ndarray, dict]:
     blocks = [item["blockId"] for item in request["blocks"]]
     paths = {block: _block_path(block) for block in blocks if _block_path(block).is_file()}
     missing = [block for block in blocks if block not in paths]
-    if missing:
-        username, password = _credentials()
-        paths.update(
-            {
-                block: _download_block(block, username, password)
-                for block in missing
-            }
-        )
-    dates = []
-    mask = _decode_blocks(tile_id, paths, dates=dates)
-    digest = hashlib.sha256(mask.astype(np.uint8).tobytes()).hexdigest()
-    return mask, {
-        **request,
-        "status": "success",
-        "blockCount": len(paths),
-        "acquisitionDates": date_range(
-            dates, source="gtk50:spatialsourcedatetime", scope="intersecting_features",
-        ),
-        "waterCount": int(mask.sum()),
-        "landCount": int(mask.size - mask.sum()),
-        "digest": digest,
-    }
+    if not missing:
+        dates = []
+        mask = _decode_blocks(tile_id, paths, dates=dates)
+        digest = hashlib.sha256(mask.astype(np.uint8).tobytes()).hexdigest()
+        return mask, {
+            **request,
+            "status": "success",
+            "blockCount": len(paths),
+            "acquisitionDates": date_range(
+                dates, source="gtk50:spatialsourcedatetime", scope="intersecting_features",
+            ),
+            "waterCount": int(mask.sum()),
+            "landCount": int(mask.size - mask.sum()),
+            "digest": digest,
+        }
+    return _acquire_wms_sea_mask(tile_id, request)
 
 
 def _read_response(connection, tile_id: str) -> dict:
@@ -443,7 +527,7 @@ def read_coastline(tile_id: str) -> dict:
 
 @visible
 def fetch_coastline(tile_id: str) -> dict:
-    """Acquire, rasterize, and persist one authoritative GTK50 sea mask."""
+    """Acquire, rasterize, and persist one authoritative sea mask."""
 
     # Provider acquisition and rasterization complete before the shared
     # terrain connection is requested. Failures cannot create or alter rows.
@@ -453,8 +537,8 @@ def fetch_coastline(tile_id: str) -> dict:
         connection,
         tile_id,
         mask,
-        SOURCE,
-        VERSION,
+        acquisition.get("source", SOURCE),
+        int(acquisition.get("version", VERSION)),
         acquisition_dates=acquisition["acquisitionDates"],
     )
     return {**acquisition, "written": written, **_read_response(connection, tile_id)}

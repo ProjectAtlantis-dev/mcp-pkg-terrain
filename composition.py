@@ -14,7 +14,8 @@ from dynamic_functions.Terrain.Database.bathymetry import (
 )
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.textures import read_texture_with_ancestor
-from dynamic_functions.Terrain.Database.tiles import read_dem_with_ancestor
+from dynamic_functions.Terrain.Database.terrain_seams import Surface, reconcile_surfaces
+from dynamic_functions.Terrain.Database.tiles import CONFIDENCE, read_dem_with_ancestor
 from dynamic_functions.Terrain.coastline import read_coastline_mask
 from dynamic_functions.Terrain.effective_heightmap import (
     SHORELINE_SEAFLOOR_DROP_M,
@@ -33,6 +34,7 @@ from dynamic_functions.Terrain.tidal_connectivity import (
     read_connectivity_snapshot,
 )
 from dynamic_functions.Terrain.tile_address import (
+    ancestor_tile_ids,
     format_tile_id,
     require_tile_id,
     tile_bounds,
@@ -155,6 +157,19 @@ def _water_state(connection: sqlite3.Connection, tile_id: str) -> dict:
     coastline = _ready_mask(
         connection, tile_id, contract_tile_id, read_coastline_mask,
     )
+    provisional = False
+    if coastline is None:
+        # Keep the actual contract row missing so acquisition can replace this
+        # temporary shoreline independently of the elevation tile.
+        for parent_id in ancestor_tile_ids(contract_tile_id):
+            parent = read_coastline_mask(connection, parent_id)
+            if parent is not None:
+                coastline = {
+                    **parent,
+                    "mask": _project_ancestor_mask(parent["mask"], parent_id, tile_id),
+                }
+                provisional = True
+                break
     hydrography = _ready_mask(
         connection, tile_id, contract_tile_id, read_hydrography_mask,
     )
@@ -177,9 +192,9 @@ def _water_state(connection: sqlite3.Connection, tile_id: str) -> dict:
         connectivity_state = "missing"
     return {
         "mask": effective,
-        "has_exact_coastline": coastline is not None,
+        "has_exact_coastline": coastline is not None and not provisional,
         "status": {
-            "coastline": "ready" if coastline is not None else "missing",
+            "coastline": "placeholder" if provisional else "ready" if coastline is not None else "missing",
             "coastlineDates": coastline["acquisition_dates"] if coastline else {"date": None, "dateEnd": None},
             "coastlineTileId": coastline["tile_id"] if coastline else None,
             "coastlineWaterCount": (
@@ -207,7 +222,8 @@ def _effective_from_ready(
     water = _water_state(connection, tile_id)
     mask = water["mask"]
     raw = dem_payload["heightmap"] if dem_payload is not None else None
-    mask_source = "ready_water_snapshot"
+    mask_source = ("ancestor_coastline" if water["status"]["coastline"] == "placeholder"
+                   else "ready_water_snapshot")
     if raw is None:
         if mask is None or not np.all(mask):
             return None, water["status"]
@@ -266,8 +282,14 @@ def _effective_from_ready(
     # contract render at -6 m.
     submerged = bathymetry_mask & np.isfinite(heightmap) & (heightmap <= 0.0)
     heightmap[submerged] -= np.float32(SHORELINE_SEAFLOOR_DROP_M)
-    valid = heightmap[np.isfinite(heightmap)]
-    payload = heightmap.astype(np.float32, copy=False).tobytes()
+    # Select an explicit owner per vertex. A real coastline outranks a
+    # provisional one. Within a mask tier, prefer supported depths, then
+    # synthetic water over exposed shoreline artifacts, then DEM confidence.
+    tier = {"ready": 3, "placeholder": 2, "missing": int(water["mask"] is not None)}
+    confidence = CONFIDENCE.get(dem_payload["source"], 1) if dem_payload else 1
+    priority = np.where(bathymetry_mask, 9, np.where(mask, 8, confidence)).astype(np.uint8)
+    priority += 10 * tier[water["status"]["coastline"]]
+    priority[~np.isfinite(heightmap)] = 0
     return {
         "state": "ready",
         "tileId": tile_id,
@@ -277,21 +299,40 @@ def _effective_from_ready(
         "verticalDatum": dem_payload["vertical_datum"] if dem_payload else None,
         "shape": [int(value) for value in heightmap.shape],
         "dtype": "float32",
-        "minimum": float(np.min(valid)) if valid.size else None,
-        "maximum": float(np.max(valid)) if valid.size else None,
-        "nanCount": int(np.isnan(heightmap).sum()),
+        "_surface": Surface(heightmap, priority),
         "waterCount": int(mask.sum()),
         "bathymetryFound": bathymetry is not None,
         "bathymetryVertices": bathymetry_vertices,
-        "digest": hashlib.sha256(payload).hexdigest(),
-        "contentBase64": base64.b64encode(payload).decode("ascii"),
     }, water["status"]
 
 
-def _compose_dem(connection: sqlite3.Connection, tile_id: str) -> dict:
-    dem = read_dem_with_ancestor(connection, tile_id)
+def finish_heightmaps(tiles: list[dict], *, camera: bool) -> None:
+    """Finalize viewer bytes and both cache identities only after all batches meet."""
+    ready = [tile["dem"]["heightmap"] for tile in tiles
+             if tile["dem"].get("heightmap", {}).get("state") == "ready"]
+    if camera:
+        reconcile_surfaces({require_tile_id(item["tileId"]): item["_surface"] for item in ready})
+    for item in ready:
+        heightmap = item.pop("_surface").heights
+        valid = heightmap[np.isfinite(heightmap)]
+        payload = heightmap.astype(np.float32, copy=False).tobytes()
+        # Preserve the binary-v1 field order and the original evidence counts.
+        counts = {key: item.pop(key) for key in ("waterCount", "bathymetryFound", "bathymetryVertices")}
+        item.update({
+            "minimum": float(np.min(valid)) if valid.size else None,
+            "maximum": float(np.max(valid)) if valid.size else None,
+            "nanCount": int(np.isnan(heightmap).sum()),
+            **counts,
+            "digest": hashlib.sha256(payload).hexdigest(),
+            "contentBase64": base64.b64encode(payload).decode("ascii"),
+        })
+
+
+def _compose_dem(connection: sqlite3.Connection, tile_id: str, synthetic=None) -> dict:
+    dem = synthetic if synthetic is not None else read_dem_with_ancestor(connection, tile_id)
     resolved_id = dem["resolved_tile_id"] if dem is not None else tile_id
-    effective, water = _effective_from_ready(connection, resolved_id, dem)
+    grid_id = tile_id if synthetic is not None else resolved_id
+    effective, water = _effective_from_ready(connection, grid_id, dem)
     if dem is None and effective is None:
         return {"state": "missing", "water": water, "heightmap": {"state": "missing"}}
     return {
@@ -357,18 +398,20 @@ def _domain_result(function, connection, tile_id: str, **kwargs) -> dict:
         }
 
 
-def compose_tiles_from_ready_data(
+def compose_tile_batch(
     connection: sqlite3.Connection,
     tile_ids: list[str],
     *,
     persist_texture_repairs: bool = False,
+    synthetic: dict[str, dict] | None = None,
 ) -> dict:
-    """Compose independent local domains for a bounded explicit tile batch."""
+    """Prepare a bounded batch with mutable, unencoded render grids."""
 
     requested = _validated_tile_ids(tile_ids)
     tiles = []
     for tile_id in requested:
-        dem = _domain_result(_compose_dem, connection, tile_id)
+        dem = _domain_result(_compose_dem, connection, tile_id,
+                             synthetic=synthetic.get(tile_id) if synthetic else None)
         texture = _domain_result(
             _compose_texture, connection, tile_id,
             persist_texture_repairs=persist_texture_repairs,
@@ -398,6 +441,18 @@ def compose_tiles_from_ready_data(
         "networkAccess": False,
         "scheduledWork": False,
     }
+
+
+def compose_tiles_from_ready_data(
+    connection: sqlite3.Connection,
+    tile_ids: list[str],
+    *,
+    persist_texture_repairs: bool = False,
+) -> dict:
+    """Compose independent local domains for a bounded explicit tile batch."""
+    batch = compose_tile_batch(connection, tile_ids, persist_texture_repairs=persist_texture_repairs)
+    finish_heightmaps(batch["tiles"], camera=False)
+    return batch
 
 
 @visible

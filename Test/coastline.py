@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 from shapely.geometry import Polygon
 
+from dynamic_functions.Terrain import coastline
 from dynamic_functions.Terrain.coastline import (
     CoastlineClobberError,
     _rasterize,
@@ -17,11 +21,38 @@ from dynamic_functions.Terrain.coastline import (
 from dynamic_functions.Terrain.Database.database import db
 
 
+def _check_sea_mask(tile_id, request):
+    size = request["resolution"] * coastline.OVERSAMPLE
+
+    def acquire(image):
+        body = io.BytesIO()
+        image.save(body, "PNG")
+        with (
+            patch.object(coastline, "_require_token", return_value="fixture"),
+            patch.object(coastline, "_http_get", return_value=(body.getvalue(), {"httpStatus": 200})),
+        ):
+            return coastline._acquire_wms_sea_mask(tile_id, request)
+
+    for image in (Image.new("RGB", (size, size)), Image.new("RGBA", (16, 16))):
+        try:
+            acquire(image)
+        except ValueError:
+            continue
+        raise AssertionError("invalid WMS reply accepted as coastline")
+    image = Image.new("RGBA", (size, size))
+    image.paste((0, 0, 255, 255), (0, 0, size, size // 2))
+    mask, metadata = acquire(image)
+    center = mask.shape[1] // 2
+    return bool(mask[-1, center] and not mask[0, center]
+                and metadata["source"] == coastline.WMS_SOURCE)
+
+
 @visible
 def coastline_offline(tile_id: str) -> dict:
     """Verify request, orientation, persistence, idempotence, and no-clobber."""
 
     request = _request_spec(tile_id)
+    valid_sea_mask = _check_sea_mask(tile_id, request)
     x0, y0, x1, y1 = request["bbox"]
     mid_y = (y0 + y1) / 2.0
     # Water occupies the geographic north half; output rows are south-first,
@@ -75,6 +106,7 @@ def coastline_offline(tile_id: str) -> dict:
             "waterCount": int(mask.sum()),
             "digest": digest,
             "southFirstOrientation": orientation,
+            "wmsSeaMask": valid_sea_mask,
             "firstWrite": first,
             "duplicateWrite": duplicate,
             "exactRoundTrip": exact,

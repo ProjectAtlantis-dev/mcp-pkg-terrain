@@ -289,6 +289,63 @@ def read_dem_payload(db: sqlite3.Connection, tile_id: str) -> dict | None:
     }
 
 
+def resample_ancestor(
+    values: np.ndarray,
+    source_address: tuple[int, int, int],
+    target_address: tuple[int, int, int],
+    output_shape: tuple[int, int],
+) -> np.ndarray:
+    """Sample a descendant's south-first grid, preserving holes in the source."""
+    source_depth, source_col, source_row = source_address
+    target_depth, target_col, target_row = target_address
+    levels = target_depth - source_depth
+    if levels < 0:
+        raise ValueError("target must be a descendant of the source")
+    scale = 1 << levels
+    offset_col = target_col - source_col * scale
+    offset_row = target_row - source_row * scale
+    if not (0 <= offset_col < scale and 0 <= offset_row < scale):
+        raise ValueError("target is outside the source tile")
+
+    rows = np.linspace(
+        offset_row * (values.shape[0] - 1) / scale,
+        (offset_row + 1) * (values.shape[0] - 1) / scale,
+        output_shape[0],
+    )
+    columns = np.linspace(
+        offset_col * (values.shape[1] - 1) / scale,
+        (offset_col + 1) * (values.shape[1] - 1) / scale,
+        output_shape[1],
+    )
+    r0 = np.floor(rows).astype(np.intp)
+    c0 = np.floor(columns).astype(np.intp)
+    r1 = np.minimum(r0 + 1, values.shape[0] - 1)
+    c1 = np.minimum(c0 + 1, values.shape[1] - 1)
+    rf = (rows - r0)[:, None]
+    cf = (columns - c0)[None, :]
+    samples = (
+        values[np.ix_(r0, c0)],
+        values[np.ix_(r0, c1)],
+        values[np.ix_(r1, c0)],
+        values[np.ix_(r1, c1)],
+    )
+    weights = (
+        (1.0 - rf) * (1.0 - cf),
+        (1.0 - rf) * cf,
+        rf * (1.0 - cf),
+        rf * cf,
+    )
+    output = np.zeros(output_shape, dtype=np.float64)
+    invalid = np.zeros(output_shape, dtype=bool)
+    for sample, weight in zip(samples, weights):
+        finite = np.isfinite(sample)
+        contributing = weight > 1e-12
+        invalid |= contributing & ~finite
+        output += np.where(finite, sample, 0.0) * weight
+    output[invalid] = np.nan
+    return output.astype(np.float32)
+
+
 def read_dem_with_ancestor(
     db: sqlite3.Connection,
     tile_id: str,
@@ -397,3 +454,74 @@ def get_metadata(db: sqlite3.Connection, key: str) -> str | None:
         (key,),
     ).fetchone()
     return row[0] if row else None
+
+
+def synthetic_children(
+    connection: sqlite3.Connection, missing: list[dict], *, persist: bool,
+) -> dict[str, dict]:
+    """Build requested child DEMs from measured ancestors, never from other placeholders."""
+    from dynamic_functions.Terrain.Database.schema import ensure_synthetic_tiles
+
+    parents = {}
+    children = {}
+    writes = []
+    for item in missing:
+        parent_id = item.get("fallbackTileId")
+        if not parent_id:
+            continue
+        if parent_id not in parents:
+            try:
+                parents[parent_id] = read_dem_payload(connection, parent_id)
+            except (ValueError, zlib.error):
+                # Leave damaged parents to the per-tile error reporting in
+                # composition so the rest of the camera remains renderable.
+                parents[parent_id] = None
+        parent = parents[parent_id]
+        if parent is None:
+            continue
+        tile_id = item["tileId"]
+        source = require_tile_id(parent_id)
+        target = require_tile_id(tile_id)
+        key = (tile_id, parent_id, parent["updated_at"])
+        cached = None
+        if persist:
+            if not children:
+                ensure_synthetic_tiles(connection)
+            cached = connection.execute(
+                "SELECT heightmap FROM synthetic_tiles WHERE tile_id=? "
+                "AND ancestor_id=? AND ancestor_updated_at=?", key,
+            ).fetchone()
+        grid = None
+        if cached is not None:
+            try:
+                grid = _decompress_float32(cached[0])
+            except (ValueError, zlib.error):
+                pass  # Recreate a damaged derived row from its measured parent.
+        if grid is None:
+            grid = resample_ancestor(parent["heightmap"], source, target, (GRID_N, GRID_N))
+            if persist:
+                writes.append((*key, _compress_array(grid)))
+        children[tile_id] = {
+            "heightmap": grid, "source": "parent_resampled",
+            "vertical_datum": parent["vertical_datum"],
+            "acquisition_dates": parent["acquisition_dates"],
+            "geometric_error": parent["geometric_error"],
+            "resolved_tile_id": parent_id, "depth_delta": target[0] - source[0],
+            "exact": False,
+        }
+    if writes:
+        connection.execute("SAVEPOINT synthetic_children")
+        try:
+            connection.executemany(
+                "INSERT INTO synthetic_tiles "
+                "(tile_id,ancestor_id,ancestor_updated_at,heightmap,source) "
+                "VALUES (?,?,?,?,'parent_resampled') ON CONFLICT(tile_id) DO UPDATE SET "
+                "ancestor_id=excluded.ancestor_id,ancestor_updated_at=excluded.ancestor_updated_at,"
+                "heightmap=excluded.heightmap", writes,
+            )
+        except Exception:
+            connection.execute("ROLLBACK TO synthetic_children")
+            raise
+        finally:
+            connection.execute("RELEASE synthetic_children")
+    return children
