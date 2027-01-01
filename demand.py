@@ -22,6 +22,7 @@ from dynamic_functions.Terrain.bathymetry_demand import (
     eligible_fjord_jobs,
     run_bathymetry_job,
 )
+from dynamic_functions.Terrain.screen_lod import select_screen_tiles
 from dynamic_functions.Terrain.camera_lod import (
     LOD_COARSE_FLOOR_DEPTH,
     compose_camera_from_ready_data,
@@ -1384,9 +1385,19 @@ def compose_camera_demand_binary_from_ready_data(
     known_digests: dict[str, str] | None = None,
     coordinator: DemandCoordinator | None = None,
     demand_origin: str = "viewer",
+    screen_lod: dict | None = None,
 ) -> tuple[bytes, dict]:
     """Return raw browser bytes while acquisition continues independently."""
 
+    # Use one leaf set for composition, acquisition and the client's history.
+    if screen_lod is None:
+        selection = select_lod_tiles(
+            camera_x, camera_y, max_range, max_depth, altitude, previous_depth,
+        )
+    else:
+        selection = select_screen_tiles(
+            connection, camera_x, camera_y, max_range, max_depth, **screen_lod,
+        )
     composition = compose_camera_from_ready_data(
         connection,
         camera_x,
@@ -1397,20 +1408,15 @@ def compose_camera_demand_binary_from_ready_data(
         previous_depth,
         origin_x,
         origin_y,
+        selection=selection,
         # Live viewer requests must retain derived repairs even when the
         # browser already holds the texture and never downloads it again.
         # Standalone composition and bathymetry probes remain read-only.
         persist_texture_repairs=demand_origin == "viewer",
         persist_synthetic_tiles=demand_origin == "viewer",
     )
-    selection = select_lod_tiles(
-        camera_x,
-        camera_y,
-        max_range,
-        max_depth,
-        altitude,
-        previous_depth,
-    )
+    if screen_lod is not None:
+        composition["lodSplits"] = selection["lodSplits"]
     selection["missing"] = composition["missing"]
     selection["coverage"] = [
         {

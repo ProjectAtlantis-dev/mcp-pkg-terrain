@@ -8,6 +8,7 @@ closes SQLite itself.
 from __future__ import annotations
 
 import datetime
+from functools import lru_cache
 import sqlite3
 import zlib
 
@@ -261,6 +262,30 @@ def write_dem(
     )
 
 
+@lru_cache(maxsize=512)
+def _decoded_grid(heights: bytes, confidence: bytes) -> tuple[np.ndarray, np.ndarray]:
+    """Reuse decoding between traversal and composition, keyed by exact bytes."""
+    grid = _decompress_float32(heights)
+    mask = _decompress_uint8(confidence)
+    grid[mask == 0] = np.nan
+    grid.flags.writeable = False
+    mask.flags.writeable = False
+    return grid, mask
+
+
+def read_lod_surface(db: sqlite3.Connection, tile_id: str) -> tuple[float, np.ndarray] | None:
+    """Read immutable survey data only. Synthetic rows never drive selection."""
+    row = db.execute(
+        "SELECT geometric_error, heightmap, confidence_map FROM tiles "
+        "WHERE tile_id=? AND heightmap IS NOT NULL AND confidence_map IS NOT NULL",
+        (tile_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    grid, _ = _decoded_grid(row[1], row[2])
+    return row[0], grid
+
+
 def read_dem_payload(db: sqlite3.Connection, tile_id: str) -> dict | None:
     """Read and decode one stored DEM, restoring no-confidence samples to NaN."""
 
@@ -273,10 +298,10 @@ def read_dem_payload(db: sqlite3.Connection, tile_id: str) -> dict | None:
     if row is None or row[4] is None or row[5] is None:
         return None
 
-    stored_heightmap = _decompress_float32(row[4])
-    confidence_map = _decompress_uint8(row[5])
-    heightmap = stored_heightmap.copy()
-    heightmap[confidence_map == 0] = np.nan
+    grid, mask = _decoded_grid(row[4], row[5])
+    # Composition and seam repair own mutable copies.
+    heightmap = grid.copy()
+    confidence_map = mask.copy()
     return {
         "tile_id": tile_id,
         "source": row[0],

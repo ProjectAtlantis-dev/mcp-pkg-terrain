@@ -547,17 +547,14 @@ def compose_camera_from_ready_data(
     *,
     persist_texture_repairs: bool = False,
     persist_synthetic_tiles: bool = False,
+    selection: dict | None = None,
 ) -> dict:
     """Select current camera LOD and compose its ready render coverage."""
 
-    selection = select_lod_tiles(
-        camera_x,
-        camera_y,
-        max_range,
-        max_depth,
-        altitude,
-        previous_depth,
-    )
+    if selection is None:
+        selection = select_lod_tiles(
+            camera_x, camera_y, max_range, max_depth, altitude, previous_depth,
+        )
     coverage = resolve_lod_coverage(connection, selection)
     # Render a non-overlapping leaf set. Keep missing[] and the source
     # coverage intact for scheduling, including when a child is synthetic.

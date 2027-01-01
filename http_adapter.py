@@ -13,6 +13,7 @@ from PIL import Image
 from starlette.responses import JSONResponse, Response
 
 from dynamic_functions.Terrain.coords import to_stereo
+from dynamic_functions.Terrain.screen_lod import parse_screen_lod
 from dynamic_functions.Terrain.Database.database import connection_lock, db
 from dynamic_functions.Terrain.Database.textures import read_texture_with_ancestor
 from dynamic_functions.Terrain.ocean_texture_serving import (
@@ -112,7 +113,11 @@ def parse_tiles_request(query: Mapping[str, str], body: object) -> dict:
         query.get("demand") == "bathymetry"
         or query.get("bathymetry") == "0"
     )
+    projection = {}
+    if not legacy_bathymetry_demand and "screenLod" in body:
+        projection["screen_lod"] = parse_screen_lod(body["screenLod"])
     return {
+        **projection,
         "camera_x": camera_x,
         "camera_y": camera_y,
         "max_range": max_range,

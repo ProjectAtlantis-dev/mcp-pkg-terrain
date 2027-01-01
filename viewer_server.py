@@ -374,7 +374,11 @@ async def _assets(_request: Request) -> JSONResponse:
     except AssetCatalogUnavailable as exc:
         log.error("Viewer asset catalog unavailable: %s", exc)
         return JSONResponse(
-            {"error": "asset_catalog_unavailable", "message": str(exc)},
+            {
+                "error": "asset_catalog_unavailable",
+                "message": str(exc),
+                "action": "Start Terrain Asset Catalog",
+            },
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
@@ -400,7 +404,11 @@ async def _vehicle_state(request: Request) -> JSONResponse:
     except WritableAssetCatalogUnavailable as exc:
         log.error("Vehicle-state asset catalog unavailable: %s", exc)
         return JSONResponse(
-            {"error": "asset_catalog_unavailable", "message": str(exc)},
+            {
+                "error": "asset_catalog_unavailable",
+                "message": str(exc),
+                "action": "Start Terrain Asset Catalog",
+            },
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
@@ -434,7 +442,11 @@ async def _asset_patch(request: Request) -> JSONResponse:
     except WritableAssetCatalogUnavailable as exc:
         log.error("Asset-patch catalog unavailable: %s", exc)
         return JSONResponse(
-            {"error": "asset_catalog_unavailable", "message": str(exc)},
+            {
+                "error": "asset_catalog_unavailable",
+                "message": str(exc),
+                "action": "Start Terrain Asset Catalog",
+            },
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
@@ -482,7 +494,11 @@ async def _buildings(request: Request) -> Response:
     except AssetCatalogUnavailable as exc:
         log.error("Viewer building catalog unavailable: %s", exc)
         return JSONResponse(
-            {"error": "asset_catalog_unavailable", "message": str(exc)},
+            {
+                "error": "asset_catalog_unavailable",
+                "message": str(exc),
+                "action": "Start Terrain Asset Catalog",
+            },
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
