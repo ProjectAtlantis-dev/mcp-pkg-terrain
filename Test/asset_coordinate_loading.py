@@ -161,7 +161,7 @@ async def asset_coordinate_loading_offline() -> dict:
         try:
             with (
                 patch.object(acq, '_CENTRES', fixture_centres),
-                patch.object(acq,'_HERE',root),
+                patch.object(acq, 'GRUNDKORT_DIR', sources),
                 patch.object(acq.assets,'db',return_value=connection),
                 patch.object(acq,'_lane',return_value=lane),
                 patch.object(acq,'_ground_tile',return_value=(ground,confidence)),
@@ -265,7 +265,7 @@ async def asset_coordinate_loading_offline() -> dict:
         try:
             with (
                 patch.object(acq, '_CENTRES', fixture_centres),
-                patch.object(acq, '_HERE', root),
+                patch.object(acq, 'GRUNDKORT_DIR', sources),
                 patch.object(acq.assets, 'db', return_value=connection),
                 patch.object(acq, '_lane', return_value=lane),
                 patch.object(acq, '_ground_tile', return_value=(ground, confidence)),

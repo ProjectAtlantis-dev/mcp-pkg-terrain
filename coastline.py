@@ -25,7 +25,7 @@ from dynamic_functions.Terrain.acquisition_dates import date_range, encode_dates
 from dynamic_functions.Terrain.dataforsyningen import _http_get, _probe_provider, _require_token
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.tiles import ensure_tile_row
-from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
+from dynamic_functions.Terrain.terrain_config import COASTLINE_BLOCKS_DIR, GREENLAND_BBOX
 from dynamic_functions.Terrain.tile_address import require_tile_id, tile_bounds
 
 
@@ -40,7 +40,7 @@ GRID_N = 65
 BLOCK_SIZE_M = 100_000
 OVERSAMPLE = 8
 EDGE_PAD_M = 100.0
-BLOCK_DIR = Path(__file__).with_name("Coastline") / "blocks"
+BLOCK_DIR = COASTLINE_BLOCKS_DIR
 
 _TO_UTM = Transformer.from_crs(3413, 3184, always_xy=True)
 _TO_STEREO = Transformer.from_crs(3184, 3413, always_xy=True)

@@ -21,11 +21,12 @@ import sqlite3
 from pathlib import Path
 
 from dynamic_functions.Terrain.Database import schema
+from dynamic_functions.Terrain.terrain_config import COASTLINE_BLOCKS_DIR, TERRAIN_DB_PATH
 
 
 TERRAIN_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE_DB = TERRAIN_DIR.parent / "Terrain_OLD" / "Database" / "terrain.db"
-DEFAULT_TARGET_DB = Path(__file__).resolve().with_name("terrain.db")
+DEFAULT_TARGET_DB = TERRAIN_DB_PATH
 
 # Ordered parent-first to satisfy foreign keys during merge mode.
 _PORTABLE_TABLES = (
@@ -138,7 +139,7 @@ def _port_merge(source: Path, target: Path) -> dict[str, int]:
 
 def _copy_coastline_blocks(source_db: Path, target_db: Path, *, dry_run: bool) -> list[str]:
     source_blocks = source_db.resolve().parents[1] / "Coastline" / "blocks"
-    target_blocks = target_db.resolve().parents[1] / "Coastline" / "blocks"
+    target_blocks = COASTLINE_BLOCKS_DIR
     if not source_blocks.is_dir():
         return []
     copied: list[str] = []
@@ -202,7 +203,7 @@ def main() -> int:
     if not args.no_blocks:
         blocks = _copy_coastline_blocks(source, target, dry_run=args.dry_run)
         verb = "Would copy" if args.dry_run else "Copied"
-        print(f"\n{verb} {len(blocks)} GTK50 .gpkg block(s) into Coastline/blocks/")
+        print(f"\n{verb} {len(blocks)} GTK50 .gpkg block(s) into {COASTLINE_BLOCKS_DIR}")
     return 0
 
 

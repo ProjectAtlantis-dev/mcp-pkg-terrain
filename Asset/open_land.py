@@ -12,17 +12,18 @@ import tempfile
 from contextlib import closing
 
 from shapely import wkb
+from shapely.geometry import Polygon
 
 from dynamic_functions.Terrain import coastline
 from dynamic_functions.Terrain.Asset import database, rebuild
 from dynamic_functions.Terrain.coords import to_wgs84
-from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
+from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX, GRUNDKORT_DIR
 from dynamic_functions.Terrain.tile_address import tile_bounds
 
 BLOCK = 'GL50:'
 GROUND = 'ground:'
 LAYER = 'GL50_BUILDING'
-_CACHE = Path(__file__).with_name('grundkort')
+_CACHE = GRUNDKORT_DIR
 _URL = 'ftps://ftp.dataforsyningen.dk/DATABOKS_GROENLAND/Vektor_50000'
 
 
@@ -85,6 +86,8 @@ def _features(path: Path, block: str, depth: int):
                     # GL50 points carry a location, not surveyed walls.
                     outline = [(x - 5, y - 4), (x + 5, y - 4), (x + 5, y + 4), (x - 5, y + 4)]
                 else:
+                    if not isinstance(shape, Polygon):
+                        continue
                     xs, ys = coastline._TO_STEREO.transform(*shape.exterior.xy)
                     outline = list(zip(xs, ys))[:-1]
                     if len(outline) < 3:

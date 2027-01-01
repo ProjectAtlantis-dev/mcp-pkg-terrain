@@ -60,7 +60,7 @@ async def check_dataforsyningen_token():
     from dynamic_functions.Terrain.dataforsyningen import dataforsyningen_fetch
     from dynamic_functions.Terrain.terrain_config import _load_environment
 
-    # The same reload terrain_start does, so this proves what the server will use
+    # The same reload start_all does, so this proves what the server will use
     _load_environment()
     try:
         result = await asyncio.to_thread(dataforsyningen_fetch, TOKEN_CHECK_TILE)
@@ -149,12 +149,12 @@ async def start_terrain():
     """
     logger.info(f"Executing start_terrain...")
 
-    from dynamic_functions.Terrain.lifecycle import terrain_start
+    from dynamic_functions.Terrain.lifecycle import start_all
 
     await atlantis.client_log("Starting Terrain...")
-    await terrain_start()
+    await start_all()
 
     terrain = await terrain_status()
     if not terrain["ok"]:
-        raise RuntimeError(f"terrain_start returned but {terrain['state']}")
+        raise RuntimeError(f"start_all returned but {terrain['state']}")
     return f"Terrain is running; {terrain['state']}"

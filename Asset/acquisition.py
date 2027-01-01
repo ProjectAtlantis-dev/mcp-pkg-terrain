@@ -24,10 +24,9 @@ from dynamic_functions.Terrain.Database.tiles import (
 from dynamic_functions.Terrain.coords import to_stereo
 from dynamic_functions.Terrain.dem_acquisition import fetch_best_dem
 from dynamic_functions.Terrain.demand import DemandLane
-from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
+from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX, GRUNDKORT_DIR
 from dynamic_functions.Terrain.tile_address import tile_bounds
 
-_HERE = Path(__file__).resolve().parent
 _REGISTRY_KEY = 'Terrain.Asset.coordinate_demand.v4'
 _INIT_LOCK = threading.Lock()
 # The full source catalog is a spatial lookup, never a configured-town allowlist.
@@ -73,8 +72,8 @@ def settlement_loaded(connection: sqlite3.Connection, code: str) -> bool:
 def _download_archive(folder: str) -> Path:
     if folder not in _FOLDERS:
         raise ValueError(f'unknown Asiaq settlement: {folder}')
-    directory = _HERE / 'grundkort'
-    directory.mkdir(exist_ok=True)
+    directory = GRUNDKORT_DIR
+    directory.mkdir(parents=True, exist_ok=True)
     target = directory / f'{folder.split("_")[0]}_TekniskGrundkort_SHP.zip'
     if target.is_file():
         return target

@@ -13,9 +13,10 @@ from typing import Any
 import atlantis
 
 from dynamic_functions.Terrain.Asset import schema
+from dynamic_functions.Terrain.terrain_config import ASSETS_DB_PATH
 
 
-DATABASE_PATH = Path(__file__).with_name("assets.db")
+DATABASE_PATH = ASSETS_DB_PATH
 _CONNECTION_KEY = "Terrain.Asset.connection.v1"
 _CONNECTION_LOCK_KEY = "Terrain.Asset.connection_lock.v1"
 _LOCK_INIT_GUARD = threading.Lock()

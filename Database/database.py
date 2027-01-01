@@ -8,9 +8,10 @@ from pathlib import Path
 import atlantis
 
 from dynamic_functions.Terrain.Database import schema
+from dynamic_functions.Terrain.terrain_config import TERRAIN_DB_PATH
 
 
-DATABASE_PATH = Path(__file__).with_name("terrain.db")
+DATABASE_PATH = TERRAIN_DB_PATH
 _CONNECTION_KEY = "Terrain.Database.connection"
 _CONNECTION_LOCK_KEY = "Terrain.Database.connection_lock.v1"
 _LOCK_INIT_GUARD = threading.Lock()
@@ -32,6 +33,7 @@ def connection_lock() -> threading.RLock:
 
 def _connect() -> sqlite3.Connection:
     """Open the one process-wide connection with terrain runtime settings."""
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(
         DATABASE_PATH,
         timeout=30.0,

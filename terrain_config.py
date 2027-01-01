@@ -4,6 +4,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Single directory owning all untracked runtime data (databases, downloaded
+# settlement archives, and optional cached GTK50 coastline blocks).
+DATA_DIR = Path(__file__).resolve().parent / "Data"
+TERRAIN_DB_PATH = DATA_DIR / "terrain.db"
+ASSETS_DB_PATH = DATA_DIR / "assets.db"
+GRUNDKORT_DIR = DATA_DIR / "grundkort"
+COASTLINE_BLOCKS_DIR = DATA_DIR / "coastline_blocks"
+
 
 def _load_environment() -> None:
     """Require and reload Terrain/.env on every server start."""

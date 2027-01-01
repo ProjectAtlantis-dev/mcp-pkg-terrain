@@ -10,9 +10,10 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from dynamic_functions.Terrain.terrain_config import ASSETS_DB_PATH
 
-_HERE = Path(__file__).resolve().parent
-_LOCAL_ASSETS_DB = _HERE / "Asset" / "assets.db"
+
+_LOCAL_ASSETS_DB = ASSETS_DB_PATH
 _BUILDING_TYPE = "BYGNING"
 _BUILDING_FULL_DETAIL_RANGE_M = 5000.0
 _BUILDING_FAR_MIN_AREA_M2 = 300.0

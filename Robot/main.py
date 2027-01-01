@@ -330,7 +330,7 @@ async def viewer_dependencies_problem() -> str | None:
 
 
 async def terrain_status() -> dict:
-    """{ok, state, url}: every part terrain_start brings up is running and /health answers"""
+    """{ok, state, url}: every part start_all brings up is running and /health answers"""
     from dynamic_functions.Terrain.Asset import database as asset
     from dynamic_functions.Terrain.Database import database
     from dynamic_functions.Terrain.Server import server

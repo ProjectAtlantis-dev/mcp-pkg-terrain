@@ -17,10 +17,11 @@ from pyproj import Transformer
 
 from dynamic_functions.Terrain.Asset import schema
 from dynamic_functions.Terrain.coords import to_wgs84
+from dynamic_functions.Terrain.terrain_config import GRUNDKORT_DIR
 
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_SOURCE_DIRECTORY = HERE / "grundkort"
+DEFAULT_SOURCE_DIRECTORY = GRUNDKORT_DIR
 DEFAULT_METADATA_PATH = HERE / "metadata.json"
 DEFAULT_GROUND_SAMPLES_PATH = HERE / "building_ground_samples.json"
 BUILDING_LAYER = "BYGNING"

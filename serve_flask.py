@@ -34,6 +34,7 @@ from dynamic_functions.Terrain.terrain_config import (
     BOOTSTRAP_SEED_DEPTH,
     GREENLAND_BBOX,
     MAX_TILE_DEPTH,
+    TERRAIN_DB_PATH,
     WMS_CONTRACT_DEPTH,
     WMS_TEXTURE_INSPECT_MIN_DEPTH,
     WMS_TEXTURE_PROBE_MAX_DEPTH,
@@ -49,8 +50,7 @@ log_d13 = logging.getLogger("terrain.d13")
 
 
 TERRAIN_DIR = Path(__file__).resolve().parent
-DATABASE_DIR = TERRAIN_DIR / "Database"
-LOCAL_DB_PATH = DATABASE_DIR / "terrain.db"
+LOCAL_DB_PATH = TERRAIN_DB_PATH
 CLIENT_LOG_PATH = TERRAIN_DIR / os.environ.get(
     "CLIENT_LOG_FILE", "client_debug.log"
 )
