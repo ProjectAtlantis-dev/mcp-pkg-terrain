@@ -10,7 +10,7 @@ import numpy as np
 
 from dynamic_functions.Terrain.Database.bathymetry import (
     complete_bathymetry_for_water,
-    read_bathymetry,
+    read_bathymetry_with_version,
 )
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.textures import read_texture_with_ancestor
@@ -256,7 +256,9 @@ def _effective_from_ready(
         )
     output_shape = (height, width)
 
-    bathymetry = read_bathymetry(connection, tile_id, output_shape)
+    bathymetry, bathymetry_version = read_bathymetry_with_version(
+        connection, tile_id, output_shape
+    )
     bathymetry_mask = np.zeros_like(mask, dtype=bool)
     bathymetry_vertices = 0
     if bathymetry is not None:
@@ -303,6 +305,7 @@ def _effective_from_ready(
         "waterCount": int(mask.sum()),
         "bathymetryFound": bathymetry is not None,
         "bathymetryVertices": bathymetry_vertices,
+        "bathymetryVersion": bathymetry_version,
     }, water["status"]
 
 
@@ -317,7 +320,7 @@ def finish_heightmaps(tiles: list[dict], *, camera: bool) -> None:
         valid = heightmap[np.isfinite(heightmap)]
         payload = heightmap.astype(np.float32, copy=False).tobytes()
         # Preserve the binary-v1 field order and the original evidence counts.
-        counts = {key: item.pop(key) for key in ("waterCount", "bathymetryFound", "bathymetryVertices")}
+        counts = {key: item.pop(key) for key in ("waterCount", "bathymetryFound", "bathymetryVertices", "bathymetryVersion")}
         item.update({
             "minimum": float(np.min(valid)) if valid.size else None,
             "maximum": float(np.max(valid)) if valid.size else None,

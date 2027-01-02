@@ -231,12 +231,12 @@ def _resample_descendants(
     return output
 
 
-def read_bathymetry(
+def read_bathymetry_with_version(
     connection: sqlite3.Connection,
     tile_id: str,
     output_shape: tuple[int, int],
-) -> np.ndarray | None:
-    """Return bathymetry sampled into ``tile_id`` or None if uncovered."""
+) -> tuple[np.ndarray | None, int | None]:
+    """Return ``(bathymetry, version)`` sampled into ``tile_id`` or ``(None, None)``."""
 
     target = require_tile_id(tile_id)
     target_depth, target_col, target_row = target
@@ -259,26 +259,30 @@ def read_bathymetry(
         )
     placeholders = ",".join("?" for _ in ancestor_ids)
     ancestor_rows = {
-        row[0]: row[1]
+        row[0]: (row[1], int(row[2]))
         for row in connection.execute(
-            "SELECT tile_id,heightmap FROM bathymetry "
+            "SELECT tile_id,heightmap,version FROM bathymetry "
             f"WHERE tile_id IN ({placeholders})",
             ancestor_ids,
         )
     }
     for source_id in ancestor_ids:
-        blob = ancestor_rows.get(source_id)
-        if blob is None:
+        entry = ancestor_rows.get(source_id)
+        if entry is None:
             continue
-        return resample_ancestor(
-            _decode_row(source_id, blob),
-            require_tile_id(source_id),
-            target,
-            output_shape,
+        blob, version = entry
+        return (
+            resample_ancestor(
+                _decode_row(source_id, blob),
+                require_tile_id(source_id),
+                target,
+                output_shape,
+            ),
+            version,
         )
 
     if target_depth >= BATHYMETRY_CONTRACT_DEPTH:
-        return None
+        return None, None
 
     maximum = connection.execute(
         "SELECT MAX(t.depth) FROM bathymetry b "
@@ -290,7 +294,7 @@ def read_bathymetry(
     for source_depth in range(target_depth + 1, maximum_depth + 1):
         scale = 1 << (source_depth - target_depth)
         rows = connection.execute(
-            "SELECT t.col,t.row,b.tile_id,b.heightmap "
+            "SELECT t.col,t.row,b.tile_id,b.heightmap,b.version "
             "FROM bathymetry b JOIN tiles t ON t.tile_id=b.tile_id "
             "WHERE t.depth=? AND t.col BETWEEN ? AND ? "
             "AND t.row BETWEEN ? AND ?",
@@ -306,9 +310,24 @@ def read_bathymetry(
             continue
         rasters = {
             (int(column), int(row)): _decode_row(source_id, blob)
-            for column, row, source_id, blob in rows
+            for column, row, source_id, blob, _ in rows
         }
-        return _resample_descendants(
-            rasters, target, source_depth, output_shape
+        version = min(int(row_version) for *_, row_version in rows)
+        return (
+            _resample_descendants(
+                rasters, target, source_depth, output_shape
+            ),
+            version,
         )
-    return None
+    return None, None
+
+
+def read_bathymetry(
+    connection: sqlite3.Connection,
+    tile_id: str,
+    output_shape: tuple[int, int],
+) -> np.ndarray | None:
+    """Return bathymetry sampled into ``tile_id`` or None if uncovered."""
+
+    values, _ = read_bathymetry_with_version(connection, tile_id, output_shape)
+    return values

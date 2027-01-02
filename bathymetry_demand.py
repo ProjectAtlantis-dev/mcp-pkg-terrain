@@ -16,6 +16,7 @@ import numpy as np
 
 from dynamic_functions.Terrain.Database.database import DATABASE_PATH, connection_lock, db
 from dynamic_functions.Terrain.Bathymetry.inputs import job_regions, missing_inputs
+from dynamic_functions.Terrain.Bathymetry.worker import VERSION as BATHYMETRY_VERSION
 from dynamic_functions.Terrain.terrain_config import (
     GREENLAND_BBOX,
     WMS_CONTRACT_DEPTH,
@@ -143,8 +144,8 @@ def eligible_fjord_jobs(
     covered = {
         row[0]
         for row in connection.execute(
-            f"SELECT tile_id FROM bathymetry WHERE tile_id IN ({marks})",
-            sorted(jobs),
+            f"SELECT tile_id FROM bathymetry WHERE tile_id IN ({marks}) AND version>=?",
+            (*sorted(jobs), BATHYMETRY_VERSION),
         )
     }
     return jobs - covered
@@ -155,7 +156,10 @@ def run_bathymetry_job(job_id: str) -> dict:
     job_regions(job_id)
     with connection_lock():
         connection = db()
-        if connection.execute("SELECT 1 FROM bathymetry WHERE tile_id=?", (job_id,)).fetchone():
+        if connection.execute(
+            "SELECT 1 FROM bathymetry WHERE tile_id=? AND version>=?",
+            (job_id, BATHYMETRY_VERSION),
+        ).fetchone():
             return {"tileId": job_id, "written": False, "rows": 0}
         missing = missing_inputs(connection, job_id)
     if any(missing.values()):

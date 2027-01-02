@@ -30,7 +30,7 @@ DATA = Path(__file__).with_name("data")
 SPAN = GREENLAND_BBOX[2] - GREENLAND_BBOX[0]
 SOURCE = "carve_v1"
 LOD_SOURCE = "carve_v1_lod"
-VERSION = 1
+VERSION = 2
 
 
 def _mosaic(connection, depth, rect):
@@ -110,10 +110,7 @@ def build(connection, tile_id):
 
     z, water, local_meta = _mosaic(connection, CARVE_DEPTH, regions[CARVE_DEPTH])
     res = local_meta["res"]
-    distance = ndimage.distance_transform_edt(water) * res
-    neighborhood = max(3, int(round(8000.0 / res)) | 1)
-    nearby_land = ndimage.uniform_filter((~water).astype(np.float64), size=neighborhood)
-    coverage = water & ((nearby_land >= 0.12) | (distance <= 2000.0))
+    coverage = water
     sampled = sample_global(np.nan_to_num(bed), meta, z.shape,
                             local_meta["x0"], local_meta["y1"], res)
     repair_resampled_waterline(sampled, water, res, meta["res"])
@@ -140,7 +137,8 @@ def build(connection, tile_id):
             covered = coverage[y:y + GRID, x:x + GRID][::-1]
             if not covered.any():
                 continue
-            grid, wet = _restore_land(grid, *originals[tid], CARVE_DEPTH, covered)
+            original, width, height, mask = originals[tid]
+            grid, wet = _restore_land(grid, original, width, height, mask, CARVE_DEPTH, covered)
             if not np.isfinite(grid).any():
                 continue
             level[col, row] = grid
@@ -158,7 +156,8 @@ def build(connection, tile_id):
         for (col, row), children in parents_of(level).items():
             tid = f"{depth}-{col}-{row}"
             grid = decimate(children, wet_groups[col, row])
-            grid, wet = _restore_land(grid, *originals[tid], depth)
+            original, width, height, mask = originals[tid]
+            grid, wet = _restore_land(grid, original, width, height, mask, depth)
             water_px = int((wet & np.isfinite(grid)).sum())
             if not water_px:
                 continue
@@ -174,14 +173,20 @@ def run(database_path: Path, tile_id: str) -> dict:
     job_regions(tile_id)
     with closing(sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
         reader.execute("BEGIN")
-        if reader.execute("SELECT 1 FROM bathymetry WHERE tile_id=?", (tile_id,)).fetchone():
+        if reader.execute(
+            "SELECT 1 FROM bathymetry WHERE tile_id=? AND version>=?",
+            (tile_id, VERSION),
+        ).fetchone():
             return {"tileId": tile_id, "written": False, "rows": 0}
         rows = build(reader, tile_id)
     with closing(sqlite3.connect(database_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)) as writer:
         writer.execute("PRAGMA foreign_keys=ON")
         with writer:
             writer.execute("BEGIN IMMEDIATE")
-            if writer.execute("SELECT 1 FROM bathymetry WHERE tile_id=?", (tile_id,)).fetchone():
+            if writer.execute(
+                "SELECT 1 FROM bathymetry WHERE tile_id=? AND version>=?",
+                (tile_id, VERSION),
+            ).fetchone():
                 return {"tileId": tile_id, "written": False, "rows": 0}
             for tid, grid, water_px, source in rows:
                 write_bathymetry(writer, tid, grid, source=source, version=VERSION,
