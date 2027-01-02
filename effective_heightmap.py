@@ -24,7 +24,7 @@ from dynamic_functions.Terrain.tile_address import require_tile_id, tile_bounds
 SOURCE = "derived_effective_heightmap"
 VERSION = 1
 WATER_FLOOR_DROP_M = 5.0
-SHORELINE_SEAFLOOR_DROP_M = 1.0
+SHORELINE_SEAFLOOR_DROP_M = 0.0
 
 
 def effective_water_mask(
