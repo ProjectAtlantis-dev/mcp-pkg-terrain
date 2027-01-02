@@ -13,14 +13,12 @@ import sqlite3
 import zlib
 
 import numpy as np
-from scipy.ndimage import binary_dilation, distance_transform_edt, label
 
 from dynamic_functions.Terrain.Database.tiles import ensure_tile_row, resample_ancestor
 from dynamic_functions.Terrain.tile_address import format_tile_id, require_tile_id
 
 
 BATHYMETRY_CONTRACT_DEPTH = 8
-MAX_SHORE_SLOPE = 1.5
 
 
 def write_bathymetry(
@@ -83,64 +81,6 @@ def write_bathymetry(
     if commit:
         connection.commit()
     return True
-
-
-def complete_bathymetry_for_water(
-    values,
-    water,
-    *,
-    cell_size_m: float,
-    max_shore_slope: float = MAX_SHORE_SLOPE,
-) -> np.ndarray:
-    """Complete coarse submarine evidence over a finer connected water mask."""
-
-    result = np.asarray(values, dtype=np.float32).copy()
-    water = np.asarray(water, dtype=bool)
-    if result.shape != water.shape:
-        raise ValueError(
-            f"bathymetry shape {result.shape} does not match water mask "
-            f"{water.shape}"
-        )
-    if not np.isfinite(cell_size_m) or cell_size_m <= 0.0:
-        raise ValueError("cell_size_m must be positive and finite")
-    if not np.isfinite(max_shore_slope) or max_shore_slope <= 0.0:
-        raise ValueError("max_shore_slope must be positive and finite")
-
-    submarine = water & np.isfinite(result) & (result < 0.0)
-    if not np.any(submarine):
-        return result
-
-    labels, component_count = label(
-        water, structure=np.ones((3, 3), dtype=np.uint8)
-    )
-    supported_water = np.zeros_like(water)
-    for component_id in range(1, component_count + 1):
-        component = labels == component_id
-        evidence = component & submarine
-        if not np.any(evidence):
-            continue
-        supported_water |= component
-        incomplete = component & np.isfinite(result) & ~submarine
-        if np.any(incomplete):
-            _, nearest = distance_transform_edt(
-                ~evidence, return_distances=True, return_indices=True
-            )
-            result[incomplete] = result[
-                nearest[0][incomplete], nearest[1][incomplete]
-            ]
-
-    shore = supported_water & binary_dilation(
-        ~water, structure=np.ones((3, 3), dtype=bool)
-    )
-    if np.any(shore):
-        result[shore] = 0.0
-        distance_m = distance_transform_edt(~shore) * float(cell_size_m)
-        shallow_limit = -float(max_shore_slope) * distance_m
-        result[supported_water] = np.maximum(
-            result[supported_water], shallow_limit[supported_water]
-        )
-        result[shore] = 0.0
-    return result
 
 
 def _decode_row(tile_id: str, blob) -> np.ndarray:

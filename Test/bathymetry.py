@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 
 from dynamic_functions.Terrain.Database.bathymetry import (
-    complete_bathymetry_for_water,
     read_bathymetry,
     write_bathymetry,
 )
@@ -13,8 +12,8 @@ from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.tiles import read_dem_payload, write_dem
 from dynamic_functions.Terrain.coastline import write_coastline_mask
 from dynamic_functions.Terrain.effective_heightmap import (
-    SHORELINE_SEAFLOOR_DROP_M,
     WATER_FLOOR_DROP_M,
+    apply_bathymetry,
     effective_heightmap_for_tile,
 )
 
@@ -119,15 +118,12 @@ def bathymetry_offline() -> dict:
         if coarse_effective is None:
             raise AssertionError("coarse effective tile was missing")
 
-        completion_values = np.full((9, 9), 20.0, dtype=np.float32)
-        completion_water = np.zeros((9, 9), dtype=bool)
-        completion_water[1:4, 1:4] = True
-        completion_water[5:8, 5:8] = True
-        completion_values[2, 2] = -30.0
-        completed = complete_bathymetry_for_water(
-            completion_values,
-            completion_water,
-            cell_size_m=10.0,
+        # Water, water over a sampled land corner, unbuilt water, land.
+        overlay = np.array([[-5.0, -5.0, -5.0, 9.0]], dtype=np.float32)
+        overlay_mask = apply_bathymetry(
+            overlay,
+            np.array([[True, True, True, False]]),
+            np.array([[-0.25, 3.0, np.nan, -40.0]], dtype=np.float32),
         )
 
         heightmap = effective["heightmap"]
@@ -151,7 +147,7 @@ def bathymetry_offline() -> dict:
                 and effective["bathymetry_vertices"] > 0
                 and np.allclose(
                     heightmap[16:, :32],
-                    expected[16:, :32] - SHORELINE_SEAFLOOR_DROP_M,
+                    expected[16:, :32],
                     atol=1e-5,
                 )
             ),
@@ -167,8 +163,12 @@ def bathymetry_offline() -> dict:
                     == -WATER_FLOOR_DROP_M
                 )
             ),
-            "completionDoesNotCrossLand": bool(
-                np.all(completed[5:8, 5:8] == 20.0)
+            "builtDepthsServedUnchanged": bool(
+                np.allclose(heightmap[water], expected[water], atol=1e-5)
+            ),
+            "onlyBuiltWaterOverlaid": bool(
+                overlay.tolist() == [[-0.25, 0.0, -5.0, 9.0]]
+                and overlay_mask.tolist() == [[True, True, False, False]]
             ),
         }
     finally:

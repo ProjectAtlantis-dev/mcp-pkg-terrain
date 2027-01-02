@@ -7,24 +7,19 @@ import sqlite3
 
 import numpy as np
 
-from dynamic_functions.Terrain.Database.bathymetry import (
-    complete_bathymetry_for_water,
-    read_bathymetry,
-)
+from dynamic_functions.Terrain.Database.bathymetry import read_bathymetry
 from dynamic_functions.Terrain.Database.database import db
 from dynamic_functions.Terrain.Database.tiles import read_dem_payload
 from dynamic_functions.Terrain.coastline import read_coastline_mask
-from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
 from dynamic_functions.Terrain.tidal_connectivity import (
     connected_hydrography_for_tile,
 )
-from dynamic_functions.Terrain.tile_address import require_tile_id, tile_bounds
+from dynamic_functions.Terrain.tile_address import require_tile_id
 
 
 SOURCE = "derived_effective_heightmap"
 VERSION = 1
 WATER_FLOOR_DROP_M = 5.0
-SHORELINE_SEAFLOOR_DROP_M = 0.0
 
 
 def effective_water_mask(
@@ -61,6 +56,24 @@ def apply_water_mask(heightmap: np.ndarray, water: np.ndarray) -> np.ndarray:
         )
     result[mask] = np.float32(-WATER_FLOOR_DROP_M)
     return result
+
+
+def apply_bathymetry(
+    heightmap: np.ndarray,
+    water: np.ndarray,
+    bathymetry: np.ndarray | None,
+) -> np.ndarray:
+    """Write built seafloor depths under water and return where they apply.
+
+    Depths are served as the solver built them. Water finer than the seafloor
+    grid can sample a land corner above sea level; its bed stays at sea level.
+    """
+
+    if bathymetry is None:
+        return np.zeros_like(water, dtype=bool)
+    covered = np.asarray(water & np.isfinite(bathymetry))
+    heightmap[covered] = np.minimum(bathymetry[covered], np.float32(0.0))
+    return covered
 
 
 def effective_heightmap_for_tile(
@@ -109,29 +122,7 @@ def effective_heightmap_for_tile(
         )
 
     bathymetry = read_bathymetry(connection, tile_id, result.shape)
-    bathymetry_mask = np.zeros_like(water, dtype=bool)
-    bathymetry_vertices = 0
-    if bathymetry is not None:
-        bbox = tile_bounds(tile_id, GREENLAND_BBOX)
-        cell_size_m = max(
-            (float(bbox[2]) - float(bbox[0])) / (result.shape[1] - 1),
-            (float(bbox[3]) - float(bbox[1])) / (result.shape[0] - 1),
-        )
-        bathymetry = complete_bathymetry_for_water(
-            bathymetry,
-            water,
-            cell_size_m=cell_size_m,
-        )
-        bathymetry_mask = np.asarray(
-            water & np.isfinite(bathymetry) & (bathymetry <= 0.0)
-        )
-        bathymetry_vertices = int(np.sum(bathymetry_mask))
-        result[bathymetry_mask] = bathymetry[bathymetry_mask]
-
-    # Keep the synthetic no-data floor at its advertised -5 m. Only measured
-    # or modeled bathymetry needs the additional shoreline separation.
-    submerged = bathymetry_mask & np.isfinite(result) & (result <= 0.0)
-    result[submerged] -= np.float32(SHORELINE_SEAFLOOR_DROP_M)
+    bathymetry_vertices = int(np.sum(apply_bathymetry(result, water, bathymetry)))
     return {
         "tile_id": tile_id,
         "heightmap": result,
@@ -166,7 +157,6 @@ def _response(connection: sqlite3.Connection, tile_id: str) -> dict:
         "bathymetryVertices": payload["bathymetry_vertices"],
         "verticalDatum": payload["vertical_datum"],
         "waterFloorDropMeters": WATER_FLOOR_DROP_M,
-        "shorelineSeafloorDropMeters": SHORELINE_SEAFLOOR_DROP_M,
         "shape": [int(heightmap.shape[0]), int(heightmap.shape[1])],
         "dtype": str(heightmap.dtype),
         "waterCount": int(water.sum()),

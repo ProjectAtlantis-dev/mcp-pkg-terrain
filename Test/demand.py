@@ -185,7 +185,7 @@ def demand_lanes_offline() -> dict:
             def refresh(self, demands: dict[str, list[str]]) -> dict:
                 self.refresh_calls.append(demands)
                 return {
-                    name: {"acceptedCount": 0}
+                    name: {"accepted": [], "acceptedCount": 0}
                     for name in demands
                 }
 

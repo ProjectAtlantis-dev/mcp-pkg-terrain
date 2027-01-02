@@ -20,7 +20,7 @@ def camera_cure_offline() -> dict:
 
     class Coordinator:
         def refresh(self, candidates):
-            return {}
+            return {"bathymetry": {"accepted": []}}
 
         def submit(self, candidates, **kwargs):
             return {}

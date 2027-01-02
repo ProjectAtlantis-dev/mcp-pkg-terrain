@@ -9,7 +9,6 @@ import sqlite3
 import numpy as np
 
 from dynamic_functions.Terrain.Database.bathymetry import (
-    complete_bathymetry_for_water,
     read_bathymetry_with_version,
 )
 from dynamic_functions.Terrain.Database.database import db
@@ -18,16 +17,15 @@ from dynamic_functions.Terrain.Database.terrain_seams import Surface, reconcile_
 from dynamic_functions.Terrain.Database.tiles import CONFIDENCE, read_dem_with_ancestor
 from dynamic_functions.Terrain.coastline import read_coastline_mask
 from dynamic_functions.Terrain.effective_heightmap import (
-    SHORELINE_SEAFLOOR_DROP_M,
     SOURCE as EFFECTIVE_SOURCE,
     VERSION as EFFECTIVE_VERSION,
     WATER_FLOOR_DROP_M,
+    apply_bathymetry,
     apply_water_mask,
 )
 from dynamic_functions.Terrain.hydrography import read_hydrography_mask
 from dynamic_functions.Terrain.ocean_texture_serving import repair_texture
 from dynamic_functions.Terrain.terrain_config import (
-    GREENLAND_BBOX,
     WMS_CONTRACT_DEPTH,
 )
 from dynamic_functions.Terrain.tidal_connectivity import (
@@ -37,7 +35,6 @@ from dynamic_functions.Terrain.tile_address import (
     ancestor_tile_ids,
     format_tile_id,
     require_tile_id,
-    tile_bounds,
 )
 
 
@@ -259,31 +256,9 @@ def _effective_from_ready(
     bathymetry, bathymetry_version = read_bathymetry_with_version(
         connection, tile_id, output_shape
     )
-    bathymetry_mask = np.zeros_like(mask, dtype=bool)
-    bathymetry_vertices = 0
-    if bathymetry is not None:
-        bbox = tile_bounds(tile_id, GREENLAND_BBOX)
-        cell_size_m = max(
-            (float(bbox[2]) - float(bbox[0])) / (width - 1),
-            (float(bbox[3]) - float(bbox[1])) / (height - 1),
-        )
-        bathymetry = complete_bathymetry_for_water(
-            bathymetry,
-            mask,
-            cell_size_m=cell_size_m,
-        )
-        bathymetry_mask = np.asarray(
-            mask & np.isfinite(bathymetry) & (bathymetry <= 0.0)
-        )
-        bathymetry_vertices = int(np.sum(bathymetry_mask))
-        heightmap[bathymetry_mask] = bathymetry[bathymetry_mask]
+    bathymetry_mask = apply_bathymetry(heightmap, mask, bathymetry)
+    bathymetry_vertices = int(np.sum(bathymetry_mask))
 
-    # The no-data water floor is already the deliberate -5 m collision
-    # clearance. Apply the extra shoreline separation only to real modeled
-    # bathymetry; lowering the synthetic fallback made its advertised -5 m
-    # contract render at -6 m.
-    submerged = bathymetry_mask & np.isfinite(heightmap) & (heightmap <= 0.0)
-    heightmap[submerged] -= np.float32(SHORELINE_SEAFLOOR_DROP_M)
     # Select an explicit owner per vertex. A real coastline outranks a
     # provisional one. Within a mask tier, prefer supported depths, then
     # synthetic water over exposed shoreline artifacts, then DEM confidence.

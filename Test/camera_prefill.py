@@ -24,7 +24,7 @@ def camera_prefill_offline() -> dict:
     class Coordinator:
         def refresh(self, candidates):
             self.candidates = candidates
-            return {}
+            return {"bathymetry": {"accepted": []}}
 
         def submit(self, candidates, **kwargs):
             self.candidates = candidates

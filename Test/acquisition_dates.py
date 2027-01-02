@@ -135,6 +135,28 @@ class AcquisitionDatesTest(unittest.TestCase):
             self.assertEqual(len(water), 1)
             self.assertEqual(islands, [])
 
+    def test_gtk_block_is_decoded_once_until_the_file_changes(self):
+        def write(path, bounds):
+            path.unlink(missing_ok=True)
+            source = sqlite3.connect(path)
+            for table in ("tidalwater_s", "island_s"):
+                source.execute(f"CREATE TABLE {table} (geom BLOB, spatialsourcedatetime TEXT)")
+            for box in bounds:
+                blob = b"GP\x00\x01" + b"\x00" * 4 + Polygon.from_bounds(*box).wkb
+                source.execute("INSERT INTO tidalwater_s VALUES (?, '2021-01-01')", (blob,))
+            source.commit()
+            source.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.gpkg"
+            write(path, [(0, 0, 10, 10)])
+            with patch.object(coastline, "shapely_transform", side_effect=lambda transform, geometry: geometry) as decode:
+                for _ in range(3):
+                    self.assertEqual(len(coastline._read_block(path, dates=[])[0]), 1)
+                self.assertEqual(decode.call_count, 1)
+                write(path, [(0, 0, 10, 10), (30, 30, 40, 40)])
+                self.assertEqual(len(coastline._read_block(path, dates=[])[0]), 2)
+
     def _publish(self):
         write_dem(self.connection, _TILE, self.heightmap, "arcticdem_10m", "EGM2008", acquisition_dates=_dates())
         write_texture_metatile(self.connection, self.children, "fixture", acquisition_dates=self.child_dates)

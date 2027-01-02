@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import zlib
@@ -22,7 +23,7 @@ from dynamic_functions.Terrain import bathymetry_demand
 from dynamic_functions.Terrain.Bathymetry.inputs import job_regions, missing_inputs
 from dynamic_functions.Terrain.Database import schema
 from dynamic_functions.Terrain.Database.tiles import ensure_tile_row
-from dynamic_functions.Terrain.demand import DemandCoordinator, DemandLane
+from dynamic_functions.Terrain.demand import DemandCoordinator, DemandLane, polling_state
 from dynamic_functions.Terrain.terrain_config import GREENLAND_BBOX
 from dynamic_functions.Terrain.tile_address import tile_bounds
 
@@ -123,6 +124,9 @@ class BathymetryWorkerTest(unittest.TestCase):
 
     def test_camera_polls_retain_only_current_job_prerequisites(self):
         lanes = {name: Mock() for name in ("dem", "coastline", "bathymetry")}
+        for name in ("dem", "coastline"):
+            lanes[name].unsettled.side_effect = list
+        lanes["bathymetry"].has_failed.return_value = False
         coordinator = DemandCoordinator(lanes)
         coordinator.refresh({"dem": ["camera"], "bathymetry": [JOB]})
         coordinator.submit_bathymetry_inputs(JOB, {"dem": ["halo"], "coastline": ["mask"]})
@@ -133,7 +137,8 @@ class BathymetryWorkerTest(unittest.TestCase):
         lanes["dem"].replace_pending.assert_called_with(["new-camera"])
         lanes["coastline"].replace_pending.assert_called_with([])
         lanes["dem"].submit.reset_mock()
-        coordinator.submit_bathymetry_inputs(JOB, {"dem": ["obsolete"]})
+        self.assertEqual(
+            coordinator.submit_bathymetry_inputs(JOB, {"dem": ["obsolete"]}), "released")
         lanes["dem"].submit.assert_not_called()
 
     def test_missing_inputs_converge_through_real_lanes_and_local_process(self):
@@ -179,16 +184,18 @@ class BathymetryWorkerTest(unittest.TestCase):
             try:
                 coordinator.refresh({"bathymetry": [JOB]})
                 self.assertTrue(lanes["bathymetry"].wait_for_idle(timeout=5))
-                failure = lanes["bathymetry"].status()["failures"][JOB]
-                self.assertTrue(failure["retryable"])
-                self.assertIn("coverage incomplete", failure["error"])
-                coordinator.refresh({"bathymetry": [JOB]})
+                status = lanes["bathymetry"].status()
+                self.assertEqual(status["waiting"], [JOB])
+                self.assertFalse(status["failures"])
+                self.assertEqual(coordinator.refresh({"bathymetry": [JOB]})["bathymetry"]["waiting"], [JOB])
+                self.assertEqual(polling_state({"bathymetry": status})["nextAction"], "poll")
+                # No further poll and no clock change: the last download alone
+                # must start the solve.
                 released.set()
-                for name in ("dem", "coastline"):
-                    self.assertTrue(lanes[name].wait_for_idle(timeout=5))
-                now[0] = 102.0
-                coordinator.refresh({"bathymetry": [JOB]})
-                self.assertTrue(lanes["bathymetry"].wait_for_idle(timeout=45))
+                deadline = time.monotonic() + 45
+                while JOB not in lanes["bathymetry"]._completed:
+                    self.assertLess(time.monotonic(), deadline, lanes["bathymetry"].status())
+                    time.sleep(0.05)
                 self.assertFalse(lanes["bathymetry"].status()["failures"])
                 for name in ("dem", "coastline"):
                     self.assertTrue(lanes[name].wait_for_idle(timeout=5))
@@ -200,6 +207,112 @@ class BathymetryWorkerTest(unittest.TestCase):
                 released.set()
                 for lane in lanes.values():
                     lane.close()
+
+    def _parked_job(self, acquire):
+        """Run a job that always misses one DEM through real lanes."""
+        lanes = {}
+
+        def job(job_id):
+            state = coordinator.submit_bathymetry_inputs(job_id, {"dem": ["tile"]})
+            if state == "stalled":
+                raise bathymetry_demand.BathymetryDeferredError("still missing")
+            return {"waiting": True}
+
+        lanes["dem"] = DemandLane("fixture-dem", acquire, 1)
+        lanes["bathymetry"] = DemandLane("fixture-jobs", job, 1)
+        coordinator = DemandCoordinator(lanes)
+        coordinator.refresh({"bathymetry": [JOB]})
+        return coordinator, lanes
+
+    def test_inputs_that_never_arrive_become_one_failure(self):
+        def no_data(_tid):
+            raise ValueError("provider has no data")
+
+        for acquire in (no_data, lambda tid: {"tileId": tid}):
+            coordinator, lanes = self._parked_job(acquire)
+            try:
+                deadline = time.monotonic() + 5
+                while JOB not in lanes["bathymetry"].status()["failures"]:
+                    self.assertLess(time.monotonic(), deadline, lanes["bathymetry"].status())
+                    time.sleep(0.01)
+                self.assertEqual(lanes["bathymetry"].status()["totals"]["started"], 2)
+                # A region without data must not hold up the next one.
+                claims = coordinator.refresh({"bathymetry": [JOB, "8-120-120", "8-121-120"]})
+                self.assertEqual(claims["bathymetry"]["claimedCount"], 2)
+            finally:
+                for lane in lanes.values():
+                    lane.close()
+
+    def test_camera_moves_reorder_and_drop_bathymetry_work(self):
+        near, far, gone = "8-100-100", "8-101-100", "8-102-100"
+        released = threading.Event()
+
+        def acquire(tid):
+            released.wait(timeout=5)
+            return {"tileId": tid}
+
+        def job(job_id):
+            coordinator.submit_bathymetry_inputs(job_id, {"dem": [f"{job_id}:a", f"{job_id}:b"]})
+            return {"waiting": True}
+
+        lanes = {"dem": DemandLane("fixture-dem", acquire, 1),
+                 "bathymetry": DemandLane("fixture-jobs", job, 1)}
+        coordinator = DemandCoordinator(lanes)
+        try:
+            lanes["dem"].submit(["busy"])
+            coordinator.refresh({"bathymetry": [gone, far, near]})
+            self.assertTrue(lanes["bathymetry"].wait_for_idle(timeout=5))
+            # Only the nearest region downloads, never the whole view.
+            self.assertEqual(lanes["dem"].status()["pending"], [f"{gone}:a", f"{gone}:b"])
+            # The camera moved on: its old region leaves the queue at once.
+            coordinator.refresh({"dem": ["camera"], "bathymetry": [near, far]})
+            self.assertTrue(lanes["bathymetry"].wait_for_idle(timeout=5))
+            dem = coordinator.refresh({"dem": ["camera"], "bathymetry": [near, far]})["dem"]
+            self.assertEqual(dem["pending"], ["camera", f"{near}:a", f"{near}:b"])
+            self.assertEqual(lanes["bathymetry"].status()["waiting"], [near])
+        finally:
+            released.set()
+            for lane in lanes.values():
+                lane.close()
+
+    def test_replaced_code_retires_the_old_queue(self):
+        from dynamic_functions.Terrain import demand
+
+        released = threading.Event()
+        lane = DemandLane("fixture-old", lambda tid: released.wait(timeout=5) and {"tileId": tid}, 1)
+        lane.submit(["running", "stale-1", "stale-2"])
+        old_key = demand._REGISTRY_PREFIX + "fixture-old"
+        demand.atlantis.server_shared.set(old_key, Mock(lanes={"dem": lane}))
+        try:
+            demand._retire_old_coordinators()
+            self.assertEqual(lane.status()["pending"], [])
+            self.assertEqual(lane.status()["active"], ["running"])
+            self.assertIsNone(demand.atlantis.server_shared.get(old_key))
+        finally:
+            released.set()
+            lane.close()
+
+    def test_leaving_the_region_releases_a_parked_job(self):
+        released = threading.Event()
+
+        def acquire(tid):
+            released.wait(timeout=5)
+            return {"tileId": tid}
+
+        coordinator, lanes = self._parked_job(acquire)
+        try:
+            self.assertTrue(lanes["bathymetry"].wait_for_idle(timeout=5))
+            self.assertEqual(lanes["bathymetry"].status()["waiting"], [JOB])
+            coordinator.refresh({"bathymetry": []})
+            self.assertEqual(lanes["bathymetry"].status()["waiting"], [])
+            released.set()
+            self.assertTrue(lanes["dem"].wait_for_idle(timeout=5))
+            coordinator._input_events.submit(int).result(timeout=5)
+            self.assertEqual(lanes["bathymetry"].status()["totals"]["started"], 1)
+        finally:
+            released.set()
+            for lane in lanes.values():
+                lane.close()
 
     def test_invalid_job_addresses_are_rejected(self):
         for tid in ("9-100-100", "8-256-0", "8-0-256", "08-100-100"):

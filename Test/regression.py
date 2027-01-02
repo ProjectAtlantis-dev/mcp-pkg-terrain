@@ -272,7 +272,8 @@ def terrain_regression() -> dict:
                 "canonicalDemPreserved",
                 "readOnlyComposition",
                 "coarseCoverageUsesFallback",
-                "completionDoesNotCrossLand",
+                "builtDepthsServedUnchanged",
+                "onlyBuiltWaterOverlaid",
             )
         }
         | {"duplicateWrite": result["duplicateWrite"] is False},

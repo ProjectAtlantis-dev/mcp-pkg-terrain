@@ -13,6 +13,7 @@ import time
 import urllib.error
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from typing import Callable
 
 import atlantis
@@ -20,6 +21,7 @@ import atlantis
 from dynamic_functions.Terrain.binary_batch import encode_composed_tiles_binary
 from dynamic_functions.Terrain.bathymetry_demand import (
     eligible_fjord_jobs,
+    log_bathymetry,
     run_bathymetry_job,
 )
 from dynamic_functions.Terrain.screen_lod import select_screen_tiles
@@ -75,7 +77,9 @@ _SQL_CHUNK = 500
 # Worker callbacks are captured by the shared coordinator across hot reloads.
 # Bump the key whenever acquisition behavior changes so new camera demand cannot
 # keep invoking a stale worker from the previous module generation.
-_REGISTRY_KEY = "Terrain.demand.registry.v9"
+_REGISTRY_PREFIX = "Terrain.demand.registry."
+_REGISTRY_KEY = _REGISTRY_PREFIX + "v12"
+_REGISTRY_LOCK = threading.Lock()
 DEFAULT_RETRY_DELAYS = (2.0, 10.0)
 EXHAUSTED_RECLAIM_DELAY = 60.0
 log = logging.getLogger("terrain.demand")
@@ -169,6 +173,11 @@ class DemandLane:
         self._active: set[str] = set()
         self._active_since: dict[str, float] = {}
         self._claimed: set[str] = set()
+        # Items parked by their worker until ``resume``. They hold no worker
+        # and no deadline, but still count as unfinished work.
+        self._waiting: dict[str, None] = {}
+        self._resumed: set[str] = set()
+        self.on_settled: Callable[[str], None] | None = None
         # ``replace_pending`` is the authoritative camera-footprint update.
         # Before the first such update, direct/manual submissions are allowed
         # to establish work normally. Afterwards, auxiliary HTTP requests may
@@ -217,6 +226,7 @@ class DemandLane:
                 if (
                     item_id in self._active
                     or item_id in self._pending
+                    or item_id in self._waiting
                     or item_id in self._completed
                     or item_id in self._failures
                 ):
@@ -286,6 +296,7 @@ class DemandLane:
                 if (
                     item_id in self._active
                     or item_id in self._pending
+                    or item_id in self._waiting
                     or item_id in self._completed
                     or item_id in self._failures
                 ):
@@ -328,6 +339,10 @@ class DemandLane:
             # successes. Fresh camera misses always retain first priority.
             validated = list(dict.fromkeys([*validated, *auxiliary]))[:MAX_DEMAND_ITEMS]
             self._claimed = set(validated)
+            self._waiting = {
+                item_id: None for item_id in self._waiting
+                if item_id in self._claimed
+            }
             previous = set(self._pending)
             previous_since = self._pending_since
             replacement: OrderedDict[str, None] = OrderedDict()
@@ -338,6 +353,7 @@ class DemandLane:
                     self._failures.pop(item_id, None)
                 if (
                     item_id in self._active
+                    or item_id in self._waiting
                     or item_id in self._completed
                     or item_id in self._failures
                 ):
@@ -365,6 +381,34 @@ class DemandLane:
             **status,
         }
 
+    def resume(self, item_id: str) -> None:
+        """Queue a parked item now that what it waited for has settled."""
+
+        with self._lock:
+            if item_id in self._active:
+                # It settled before its worker finished parking the item.
+                self._resumed.add(item_id)
+            elif item_id in self._waiting:
+                del self._waiting[item_id]
+                self._pending[item_id] = None
+                self._pending_since[item_id] = self._clock()
+                self._dispatch_locked()
+
+    def has_failed(self, item_id: str) -> bool:
+        with self._lock:
+            return item_id in self._failures
+
+    def unsettled(self, item_ids: list[str]) -> list[str]:
+        """Return the items that will still report through ``on_settled``."""
+
+        with self._lock:
+            return [
+                item_id for item_id in item_ids
+                if item_id in self._active
+                or item_id in self._pending
+                or self._failures.get(item_id, {}).get("retryable")
+            ]
+
     def _dispatch_locked(self) -> None:
         while self._pending and len(self._active) < self.capacity:
             item_id, _ = self._pending.popitem(last=False)
@@ -389,9 +433,17 @@ class DemandLane:
                 result = future.result()
                 if not isinstance(result, dict):
                     raise TypeError("demand workers must return an object")
-                if not result.get("deferred", False):
-                    self._completed.add(item_id)
-                self._succeeded_total += 1
+                if result.get("waiting", False):
+                    self._attempts.pop(item_id, None)
+                    if item_id in self._resumed:
+                        self._pending[item_id] = None
+                        self._pending_since[item_id] = self._clock()
+                    elif item_id in self._claimed:
+                        self._waiting[item_id] = None
+                else:
+                    if not result.get("deferred", False):
+                        self._completed.add(item_id)
+                    self._succeeded_total += 1
             except Exception as exc:
                 self._failed_total += 1
                 attempts = self._attempts[item_id]
@@ -427,9 +479,13 @@ class DemandLane:
                     type(exc).__name__,
                     exc,
                 )
+            self._resumed.discard(item_id)
+            settled = not self._failures.get(item_id, {}).get("retryable")
             self._dispatch_locked()
             if not self._active and not self._pending:
                 self._idle.notify_all()
+        if settled and self.on_settled is not None:
+            self.on_settled(item_id)
 
     def _retry_eligible_locked(self, item_id: str) -> bool:
         failure = self._failures.get(item_id)
@@ -478,6 +534,7 @@ class DemandLane:
             "claimedActive": sorted(claimed_active),
             "staleActive": sorted(self._active - self._claimed),
             "pending": list(self._pending),
+            "waiting": list(self._waiting),
             "activeCount": len(self._active),
             "claimedActiveCount": len(claimed_active),
             "staleActiveCount": len(self._active - self._claimed),
@@ -550,6 +607,7 @@ class DemandLane:
                 "claimedActiveCount": len(claimed_active),
                 "staleActiveCount": len(stale_active),
                 "pendingCount": len(self._pending),
+                "waitingCount": len(self._waiting),
                 "claimedCount": len(self._claimed),
                 "completedCount": len(self._completed),
                 "retryableFailureCount": retryable_failures,
@@ -596,7 +654,11 @@ class DemandLane:
             self._claimed.clear()
             self._pending.clear()
             self._pending_since.clear()
+            self._waiting.clear()
         self._executor.shutdown(wait=True, cancel_futures=True)
+
+
+BATHYMETRY_INPUT_LANES = ("dem", "coastline")
 
 
 class DemandCoordinator:
@@ -606,15 +668,79 @@ class DemandCoordinator:
         self.lanes = dict(lanes)
         self._bathymetry_input_lock = threading.RLock()
         self._bathymetry_jobs: set[str] | None = None
+        # Inputs each parked job still waits for, and what it last asked for.
         self._bathymetry_inputs: dict[str, dict[str, list[str]]] = {}
+        self._bathymetry_requests: dict[str, dict[str, list[str]]] = {}
+        # Lanes report completions while holding their own locks. Handle them
+        # on a separate thread so no lane ever waits for the coordinator.
+        self._input_events = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="terrain-bathymetry-inputs",
+        )
+        for name in BATHYMETRY_INPUT_LANES:
+            if "bathymetry" in self.lanes and name in self.lanes:
+                self.lanes[name].on_settled = partial(
+                    self._input_events.submit, self._input_settled, name
+                )
 
-    def submit_bathymetry_inputs(self, job_id: str, demands: dict[str, list[str]]) -> dict:
-        """Keep a visible job's prerequisites claimed across camera polls."""
+    def submit_bathymetry_inputs(self, job_id: str, demands: dict[str, list[str]]) -> str:
+        """Request a visible job's prerequisites and say how the job proceeds.
+
+        ``waiting``: the job resumes once its last input settles.
+        ``released``: the camera no longer wants the job.
+        ``stalled``: these same inputs already settled without arriving.
+        """
+
         with self._bathymetry_input_lock:
             if self._bathymetry_jobs is not None and job_id not in self._bathymetry_jobs:
-                return {}
-            self._bathymetry_inputs[job_id] = demands
-            return self.submit(demands, reopen_completed=True)
+                return "released"
+            if self._bathymetry_requests.get(job_id) == demands:
+                del self._bathymetry_requests[job_id]
+                return "stalled"
+            self._bathymetry_requests[job_id] = demands
+            self.submit(demands, reopen_completed=True)
+            self._bathymetry_inputs[job_id] = {
+                name: self.lanes[name].unsettled(ids)
+                for name, ids in demands.items()
+            }
+            self._resume_ready_job(job_id)
+            return "waiting"
+
+    def _nearest_job(self, job_ids: list[str]) -> list[str]:
+        """Work on one region at a time, in camera order.
+
+        A region needs hundreds of downloads. Asking for every region in view
+        would bury the queues in work for water far from the camera. Regions
+        that failed keep their claim, so they retry without blocking the next.
+        """
+
+        selected = []
+        for job_id in job_ids:
+            selected.append(job_id)
+            if not self.lanes["bathymetry"].has_failed(job_id):
+                break
+        return selected
+
+    def _resume_ready_job(self, job_id: str) -> None:
+        if not any(self._bathymetry_inputs[job_id].values()):
+            del self._bathymetry_inputs[job_id]
+            self.lanes["bathymetry"].resume(job_id)
+
+    def _input_settled(self, lane_name: str, item_id: str) -> None:
+        """Start every parked job whose last missing input just settled."""
+
+        try:
+            with self._bathymetry_input_lock:
+                for job_id, inputs in list(self._bathymetry_inputs.items()):
+                    if item_id in inputs.get(lane_name, []):
+                        inputs[lane_name].remove(item_id)
+                        self._resume_ready_job(job_id)
+        except Exception:
+            # This runs on its own thread; nobody else would see the error.
+            log.exception(
+                "bathymetry input event failed lane=%s item=%s",
+                lane_name, item_id,
+            )
+            raise
 
     def submit(
         self,
@@ -648,9 +774,18 @@ class DemandCoordinator:
         if unknown:
             raise ValueError(f"unknown terrain demand lanes: {sorted(unknown)}")
         with self._bathymetry_input_lock:
+            if "bathymetry" in demands:
+                demands = {
+                    **demands,
+                    "bathymetry": self._nearest_job(demands["bathymetry"]),
+                }
             self._bathymetry_jobs = set(demands.get("bathymetry", []))
             self._bathymetry_inputs = {
                 job: inputs for job, inputs in self._bathymetry_inputs.items()
+                if job in self._bathymetry_jobs
+            }
+            self._bathymetry_requests = {
+                job: inputs for job, inputs in self._bathymetry_requests.items()
                 if job in self._bathymetry_jobs
             }
             auxiliary: dict[str, list[str]] = {}
@@ -694,7 +829,7 @@ def polling_state(lanes: dict[str, dict], now: float | None = None) -> dict:
             else:
                 lane_terminal += 1
         active += len(claimed_active)
-        pending += len(lane_pending)
+        pending += len(lane_pending) + len(lane.get("waiting", []))
         retryable += len(lane_retry_times)
         terminal += lane_terminal
         retry_times.extend(lane_retry_times)
@@ -738,7 +873,10 @@ def backlog_polling_state(
 
     current_time = time.time() if now is None else float(now)
     active = sum(lane["claimedActiveCount"] for lane in lanes.values())
-    pending = sum(lane["pendingCount"] for lane in lanes.values())
+    pending = sum(
+        lane["pendingCount"] + lane.get("waitingCount", 0)
+        for lane in lanes.values()
+    )
     retryable = sum(
         lane["retryableFailureCount"] for lane in lanes.values()
     )
@@ -939,11 +1077,23 @@ def _new_coordinator() -> DemandCoordinator:
 
 
 def _coordinator() -> DemandCoordinator:
-    coordinator = atlantis.server_shared.get(_REGISTRY_KEY)
-    if coordinator is None:
-        coordinator = _new_coordinator()
-        atlantis.server_shared.set(_REGISTRY_KEY, coordinator)
+    with _REGISTRY_LOCK:
+        coordinator = atlantis.server_shared.get(_REGISTRY_KEY)
+        if coordinator is None:
+            _retire_old_coordinators()
+            coordinator = _new_coordinator()
+            atlantis.server_shared.set(_REGISTRY_KEY, coordinator)
     return coordinator
+
+
+def _retire_old_coordinators() -> None:
+    """Drop queues left by earlier code; only work already running finishes."""
+
+    for key in atlantis.server_shared.keys():
+        if str(key).startswith(_REGISTRY_PREFIX) and key != _REGISTRY_KEY:
+            for lane in atlantis.server_shared.get(key).lanes.values():
+                lane.replace_pending([])
+            atlantis.server_shared.remove(key)
 
 
 def _contract_tile_id(tile_id: str) -> str:
@@ -1067,7 +1217,8 @@ def demand_candidates(
     missing_texture_targets = [
         tile_id for tile_id in domain_ids if tile_id not in ready_texture
     ]
-    bathymetry_jobs = sorted(eligible_fjord_jobs(connection, domain_ids))
+    # Nearest water first: one lane builds these regions in turn.
+    bathymetry_jobs = eligible_fjord_jobs(connection, [*targets, *coverage])
     return {
         "dem": [tile_id for tile_id in dem_ids if tile_id not in ready_dem],
         "texture": list(
@@ -1148,6 +1299,9 @@ def submit_camera_demand_from_selection(
         # The latest camera claim authoritatively replaces stale unstarted
         # viewer work in every lane.
         submitted = lanes.refresh(candidates)
+        requested = submitted["bathymetry"]["accepted"]
+        if requested:
+            log_bathymetry("requested " + ", ".join(requested))
     else:
         # A bathymetry prerequisite request probes terrain availability. It
         # may request DEM/coastline prerequisites, but must never replace the
@@ -1334,7 +1488,7 @@ def _browser_pipeline_fields(demand: dict) -> dict:
             {"claimedActive": [], "pending": [], "failures": {}},
         )
         active = len(lane["claimedActive"])
-        pending = len(lane["pending"])
+        pending = len(lane["pending"]) + len(lane.get("waiting", []))
         retryable = sum(
             1
             for failure in lane["failures"].values()

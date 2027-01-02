@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from dynamic_functions.Terrain.bathymetry_demand import (
+    BATHYMETRY_VERSION,
     BathymetryDeferredError,
     BathymetryWorkerError,
     eligible_fjord_jobs,
@@ -26,9 +27,14 @@ _NEAR_WATER = "12-1602-1600"
 _FAR_WATER = "12-1616-1600"
 _LAND = "12-1600-1601"
 _NO_MASK = "12-1601-1601"
+# Distant water the camera draws with coarse tiles.
+_COARSE_WATER = "11-824-800"
+_COARSE_COAST = "11-825-800"
+_COARSE_NO_MASK = "11-832-800"
 _MIXED_JOB = "8-99-100"
 _NEAR_JOB = "8-100-100"
 _FAR_JOB = "8-101-100"
+_COARSE_JOB = "8-103-100"
 
 
 @visible
@@ -44,6 +50,10 @@ def bathymetry_demand_offline() -> dict:
             _FAR_WATER,
             _LAND,
             _NO_MASK,
+            _COARSE_WATER,
+            _COARSE_COAST,
+            _COARSE_NO_MASK,
+            _COARSE_JOB,
             _MIXED_JOB,
             _NEAR_JOB,
             _FAR_JOB,
@@ -69,6 +79,8 @@ def bathymetry_demand_offline() -> dict:
             (_NEAR_WATER, water),
             (_FAR_WATER, water),
             (_LAND, land),
+            (_COARSE_WATER, water),
+            (_COARSE_COAST, mixed),
         ):
             write_coastline_mask(
                 connection,
@@ -89,11 +101,15 @@ def bathymetry_demand_offline() -> dict:
             _MIXED_JOB,
             np.full((65, 65), -20.0, dtype=np.float32),
             source="fixture_bathymetry",
-            version=1,
+            version=BATHYMETRY_VERSION,
             commit=False,
         )
         remaining = eligible_fjord_jobs(connection, visible)
-        coarse = eligible_fjord_jobs(connection, ["11-800-800"])
+        coarse = eligible_fjord_jobs(connection, [_COARSE_WATER])
+        coarse_unknown = eligible_fjord_jobs(connection, [_COARSE_NO_MASK])
+        camera_order = eligible_fjord_jobs(
+            connection, [_COARSE_WATER, _NEAR_WATER]
+        )
 
         with (
             patch("dynamic_functions.Terrain.bathymetry_demand.db", return_value=connection),
@@ -162,12 +178,21 @@ def bathymetry_demand_offline() -> dict:
             patch("dynamic_functions.Terrain.demand._coordinator") as coordinator,
             patch("dynamic_functions.Terrain.bathymetry_demand.subprocess.run") as subprocess_run,
         ):
+            submit = coordinator.return_value.submit_bathymetry_inputs
+            submit.return_value = "waiting"
+            parked = run_bathymetry_job(_NEAR_JOB)
+            submit.return_value = "released"
+            released = run_bathymetry_job(_NEAR_JOB)
+            assert parked == {"tileId": _NEAR_JOB, "waiting": True}, parked
+            assert released == {"tileId": _NEAR_JOB, "deferred": True}, released
+            submit.reset_mock()
+            submit.return_value = "stalled"
             try:
                 run_bathymetry_job(_NEAR_JOB)
             except BathymetryDeferredError:
                 pass
             else:
-                raise AssertionError("incomplete inputs must defer bathymetry")
+                raise AssertionError("inputs that never arrive must fail")
             coordinator.return_value.submit_bathymetry_inputs.assert_called_once_with(
                 _NEAR_JOB, {"dem": [_MIXED], "coastline": [_NEAR_WATER]},
             )
@@ -176,9 +201,11 @@ def bathymetry_demand_offline() -> dict:
             "mixedCoastEligible": _MIXED_JOB in first,
             "nearWaterEligible": _NEAR_JOB in first,
             "farWaterExcluded": _FAR_JOB not in first,
-            "landAndMissingExcluded": first == {_MIXED_JOB, _NEAR_JOB},
-            "existingCoverageExcluded": remaining == {_NEAR_JOB},
-            "contractDepthRequired": coarse == set(),
+            "landAndMissingExcluded": first == [_MIXED_JOB, _NEAR_JOB],
+            "existingCoverageExcluded": remaining == [_NEAR_JOB],
+            "coarseCameraWaterEligible": coarse == [_COARSE_JOB],
+            "coarseWithoutMaskExcluded": coarse_unknown == [],
+            "cameraOrderPreserved": camera_order == [_COARSE_JOB, _NEAR_JOB],
             "readOnlySelection": read_only,
             "workerUsesTargetRuntime": bool(
                 worker_result["written"]

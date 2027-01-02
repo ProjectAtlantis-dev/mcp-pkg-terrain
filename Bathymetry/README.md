@@ -21,7 +21,10 @@ survey files involved.
 ## Invariants
 
 - Bathymetry never modifies DEM or coastline source data.
-- An existing depth-8 result makes a repeated job a no-op.
+- A depth-8 result from the current solver version makes a repeated job a no-op.
+  Older versions are served until their block is rebuilt.
+- Built depths are served unchanged. Water without a built block gets a flat
+  −5 m floor (`WATER_FLOOR_DROP_M`).
 - Moving the camera away releases that region's pending claims.
 - Keep `data/detail_atlas.npy` and `data/detail_atlas_res.npy` in source
   control, so a clean checkout reproduces the same seafloor.

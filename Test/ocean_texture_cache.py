@@ -86,7 +86,7 @@ def _tile_response_cache() -> dict:
 
     class NoWorkers:
         def refresh(self, candidates):
-            return {}
+            return {"bathymetry": {"accepted": [], "acceptedCount": 0}}
 
         def status(self):
             return {name: {"claimedActive": [], "pending": [], "failures": {}}

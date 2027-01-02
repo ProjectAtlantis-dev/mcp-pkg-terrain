@@ -8,6 +8,7 @@ import io
 import sqlite3
 import urllib.parse
 import zlib
+from functools import lru_cache
 from pathlib import Path
 
 import atlantis
@@ -19,6 +20,7 @@ from rasterio.transform import from_bounds as transform_from_bounds
 from rasterio.warp import Resampling, reproject, transform_bounds
 from shapely import wkb as shapely_wkb
 from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform
 
 from dynamic_functions.Terrain.acquisition_dates import date_range, encode_dates, decode_dates
@@ -231,6 +233,38 @@ def _gpkg_wkb(blob: bytes) -> bytes:
     return bytes(blob[8 + envelope_length :])
 
 
+@lru_cache(maxsize=4)
+def _block_shapes(
+    path: Path, _modified_ns: int, _size: int, with_dates: bool,
+) -> tuple[tuple[str, BaseGeometry, str | None], ...]:
+    """Decode and project one 100 km block once for all tiles inside it.
+
+    The modification time and size belong to the key: a replaced file is
+    decoded again. Shapes are immutable and shared between tiles.
+    """
+
+    shapes = []
+    source = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        for table in ("tidalwater_s", "island_s"):
+            try:
+                columns = "geom, spatialsourcedatetime" if with_dates else "geom"
+                rows = source.execute(f'SELECT {columns} FROM "{table}"').fetchall()
+            except sqlite3.OperationalError as exc:
+                raise ValueError(f"GTK50 block cannot read {table} ({columns}): {exc}") from exc
+            for row in rows:
+                if row[0] is None:
+                    continue
+                geometry = shapely_wkb.loads(_gpkg_wkb(row[0]))
+                geometry = shapely_transform(_TO_STEREO.transform, geometry)
+                shapes.append((table, geometry, row[1] if with_dates else None))
+    finally:
+        source.close()
+    if not shapes:
+        raise ValueError(f"GTK50 block contains no coastline geometry: {path}")
+    return tuple(shapes)
+
+
 def _read_block(
     path: Path, *, bbox: tuple | None = None, dates: list | None = None,
 ) -> tuple[list[Polygon], list[Polygon]]:
@@ -238,36 +272,19 @@ def _read_block(
 
     if not path.is_file():
         raise FileNotFoundError(path)
-    water: list[Polygon] = []
-    islands: list[Polygon] = []
+    status = path.stat()
+    targets: dict[str, list[Polygon]] = {"tidalwater_s": [], "island_s": []}
     footprint = Polygon.from_bounds(*bbox) if bbox is not None else None
-    has_geometry = False
-    source = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        for table, target in (("tidalwater_s", water), ("island_s", islands)):
-            try:
-                columns = "geom, spatialsourcedatetime" if dates is not None else "geom"
-                rows = source.execute(f'SELECT {columns} FROM "{table}"').fetchall()
-            except sqlite3.OperationalError as exc:
-                raise ValueError(f"GTK50 block cannot read {table} ({columns}): {exc}") from exc
-            for row in rows:
-                blob = row[0]
-                if blob is None:
-                    continue
-                geometry = shapely_wkb.loads(_gpkg_wkb(blob))
-                geometry = shapely_transform(_TO_STEREO.transform, geometry)
-                has_geometry = True
-                if footprint is not None and not geometry.intersects(footprint):
-                    continue
-                if dates is not None:
-                    dates.append(row[1])
-                parts = geometry.geoms if isinstance(geometry, MultiPolygon) else [geometry]
-                target.extend(part for part in parts if isinstance(part, Polygon))
-    finally:
-        source.close()
-    if not has_geometry:
-        raise ValueError(f"GTK50 block contains no coastline geometry: {path}")
-    return water, islands
+    for table, geometry, date in _block_shapes(
+        path, status.st_mtime_ns, status.st_size, dates is not None,
+    ):
+        if footprint is not None and not geometry.intersects(footprint):
+            continue
+        if dates is not None:
+            dates.append(date)
+        parts = geometry.geoms if isinstance(geometry, MultiPolygon) else [geometry]
+        targets[table].extend(part for part in parts if isinstance(part, Polygon))
+    return targets["tidalwater_s"], targets["island_s"]
 
 
 def _rasterize(
